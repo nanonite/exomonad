@@ -154,6 +154,13 @@ python3 ~/.exo/tl_loop.pyz status --project-root .
 python3 ~/.exo/tl_loop.pyz gate --project-root . --run-id root --name <gate> --approve
 ```
 
+The workspace ledger is an append-only record, not fresh-run input.
+`--start`/`--recreate` seed the new checkpoint's cursor at the current ledger
+tail without deleting or rewriting any segment, including for nested and
+sub-TL runs whose owner coordinates are added to the same checkpoint; only
+`--continue` replays unconsumed events, and replay ignores slices absent from
+the current plan manifest. See `docs/guides/init-and-sessions.md`.
+
 This is also the supported way to retire a run whose plan is finished because a
 stage was operator-skipped. Branch cleanup derives from the durable run
 checkpoints, so a `running` invocation record for a durably `skipped` slice is

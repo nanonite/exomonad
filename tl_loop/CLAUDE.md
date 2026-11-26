@@ -659,6 +659,20 @@ log file is created. A ledger `run_id` mismatch is retained as a reader finding
 and surfaced in controller diagnostics rather than being reported only as
 silence.
 
+The ledger is an append-only record shared by every run in the workspace, not
+run input. When `--start` or `--recreate` creates a new checkpoint, the durable
+cursor is seeded at the current ledger tail (`capture_snapshot(0)`'s
+`boundary_run_seq`), so no pre-start event is replayed; the segments themselves
+are never deleted or rewritten. Only `--continue` replays events after the
+persisted cursor. The tail seed survives the owner-coordinate branch used by
+nested and sub-TL runs: those coordinates are added to the same fresh
+checkpoint, never written as a replacement state, so every fresh-start shape
+keeps the tail. Replay is also scoped to the accepted plan manifest: an
+`agent.task_blocked` (or other slice-naming event) whose slice/leaf is absent
+from the current manifest is acknowledged as history and cannot open a human
+gate, while an event for a declared slice still follows its normal recovery or
+park path.
+
 ## Durable child-dispatch protocol
 
 Every worker or leaf spawn is a durable two-boundary operation. Before calling

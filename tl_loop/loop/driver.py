@@ -2093,20 +2093,37 @@ def run_tl_loop(
 
     if existing_state is None:
         root_state: dict[str, object] = {}
+        if selected.session_mode in {"start", "recreate"}:
+            # The shared ledger is an append-only record of every run.  A fresh
+            # run starts at the ledger tail so events written by a prior plan
+            # are never replayed as input; only --continue may replay them.
+            ledger_tail = source.capture_snapshot(0).boundary_run_seq
+            if type(ledger_tail) is not int or ledger_tail < 0:
+                raise TLLoopError("fresh run could not establish the ledger tail")
+            root_state["events"] = {"last_consumed_offset": ledger_tail}
+            LOGGER.info(
+                "[TL loop] fresh run starts after ledger tail=%s session_mode=%s",
+                ledger_tail,
+                selected.session_mode,
+            )
         if (
             work_plan.sub_tls
             or selected.parent_branch is not None
             or selected.worktree is not None
             or selected.depth > 0
         ):
-            root_state = {
-                "owner_branch": selected.branch,
-                "owner_worktree": _effective_worktree(selected, Path(root_dir), run_id),
-                "parent_branch": selected.parent_branch,
-                "parent_run_id": selected.parent_run_id,
-                "parent_agent_id": selected.parent_agent_id,
-                "depth": selected.depth,
-            }
+            # Owner coordinates are additive: a nested/sub-TL run still keeps
+            # the fresh-start cursor seeded above.
+            root_state.update(
+                {
+                    "owner_branch": selected.branch,
+                    "owner_worktree": _effective_worktree(selected, Path(root_dir), run_id),
+                    "parent_branch": selected.parent_branch,
+                    "parent_run_id": selected.parent_run_id,
+                    "parent_agent_id": selected.parent_agent_id,
+                    "depth": selected.depth,
+                }
+            )
         if selected.goals is not None:
             root_state["goals"] = _encode_goals(selected.goals)
         if initial_slices is not None:
@@ -5126,6 +5143,10 @@ def _blocking_quarantine_reason(
         if event.run_id not in {None, ledger_run_id}:
             continue
         if event.kind is EventKind.AGENT_TASK_BLOCKED:
+            # Quarantine is also replayed history: a blocked event naming no
+            # slice in the current manifest cannot hold the current run.
+            if not _task_blocked_belongs_to_manifest(event, state):
+                continue
             if _resolve_task_blocked_owner(event, state, store).owner is None:
                 return f"quarantined_blocker_unresolved:{event.run_seq}"
             continue
@@ -11944,6 +11965,24 @@ def _run_loop(
                 break
             continue
         if event.kind is EventKind.AGENT_TASK_BLOCKED:
+            if not _task_blocked_belongs_to_manifest(event, state):
+                # The ledger records every past plan.  A blocked event naming a
+                # slice this run never declared is not run input: acknowledge it
+                # and keep it as history without opening a human gate.
+                diagnostics.filtered += 1
+                _checkpoint_and_ack(
+                    store,
+                    source,
+                    event,
+                    state,
+                    phase,
+                    acknowledge=not replaying,
+                )
+                if not replaying:
+                    diagnostics.acknowledged += 1
+                _release_replayed_event(store, event, replaying)
+                state = store.load()
+                continue
             state, routed = _route_task_blocked_event(
                 event,
                 plan,
@@ -34673,23 +34712,29 @@ def _child_owner_checkpoint_matches(
     )
 
 
+def _task_blocked_belongs_to_manifest(event: EventEnvelope, state: RunState) -> bool:
+    """Return whether a blocked event names a slice the current plan declares."""
+    manifest = state.plan_manifest
+    if manifest is None:
+        return True
+    return _manifest_contains_blocked_slice(event, manifest)
+
+
 def _manifest_contains_blocked_slice(event: EventEnvelope, manifest: PlanManifest) -> bool:
-    """Check only canonical slice aliases against declared leaf names."""
+    """Check only canonical slice aliases against declared manifest slices."""
     blocked = event.task_blocked
     if blocked is None:
         return False
     observed = {blocked.slice_id, event.slice_id, event.data.get("slice_id")}
-    names = {node.name for node in manifest.nodes if node.kind in {"leaf", "worker"}}
-    for child in manifest.child_manifests.values():
-        names.update(_manifest_leaf_names(child))
+    names = _manifest_slice_names(manifest)
     return any(isinstance(value, str) and value in names for value in observed)
 
 
-def _manifest_leaf_names(manifest: PlanManifest) -> set[str]:
-    """Return declared leaf and worker names from a recursive child manifest."""
-    names = {node.name for node in manifest.nodes if node.kind in {"leaf", "worker"}}
+def _manifest_slice_names(manifest: PlanManifest) -> set[str]:
+    """Return every declared slice name from a recursive manifest tree."""
+    names = {node.name for node in manifest.nodes}
     for child in manifest.child_manifests.values():
-        names.update(_manifest_leaf_names(child))
+        names.update(_manifest_slice_names(child))
     return names
 
 

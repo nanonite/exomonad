@@ -24,6 +24,20 @@ and the run checkpoint. In this surface-only phase, omitting a mode retains the
 explicit destruction-plan confirmation. tl_loop status reports the recorded
 mode alongside the durable state.
 
+**The shared ledger is a record, not fresh-run input.** `.exo/ledger/segments`
+and `.exo/run_id` are workspace-wide and append-only. `--start` and `--recreate`
+do not delete or rewrite either. A fresh checkpoint seeds its durable
+`events.last_consumed_offset` at the current ledger tail, so events written by
+an earlier plan are history and are never replayed as input. This holds for
+nested and sub-TL runs too: their owner coordinates are added to the same fresh
+checkpoint rather than replacing it. `--continue` is the only mode that replays
+unconsumed events, beginning at the checkpoint's persisted cursor. Replay is
+also scoped to the current plan: an event naming a slice or leaf that the
+accepted plan manifest does not declare is acknowledged as history and cannot
+open a human gate, while an event for a declared slice (such as
+`agent.task_blocked`) still follows the normal recovery or park path.
+`--start` leaves every ledger segment byte-identical.
+
 **Retiring a run with an operator-skipped stage.** `exomonad init --recreate
 --confirm-recreate` is the supported way to replace a run whose plan is finished
 because a stage was operator-skipped (including a `--dependency-policy block`
