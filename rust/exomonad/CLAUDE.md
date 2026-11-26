@@ -77,6 +77,15 @@ Init also refreshes project-local WASM from `~/.exo/wasm/` if the global copy is
 Claude MCP is auto-registered during init. Other harnesses use their standard MCP registration.
 
 Use `--recreate` to delete an existing session and create fresh (e.g., after binary updates).
+Recreate branch cleanup reads the durable run checkpoints under
+`.exo/tl-loop/<run-scope>/run.json`: an invocation that still reads `running`
+for a durably `skipped` slice is stale and does not count as live, and a
+durably `merged` leaf does not gate on a missing
+`.exo/agents/<agent>/identity.json`. Every other gate still refuses: a live
+invocation for a non-skipped slice, unverified unique commits, dirty
+worktrees, a missing identity for a leaf that is not durably merged, and
+protected PRs without `--force-recreate`. `--recreate-dry-run` builds the same
+plan and reports the same decisions.
 The `record-plan-snapshot` stdin command persists plan bytes captured by a
 controller. It holds the plan transition lock, rejects any existing transition
 journal, and repairs a missing digest only for an identical snapshot.

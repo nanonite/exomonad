@@ -120,6 +120,11 @@ struct OrderedBranchSpec {
     parent_agent: String,
     agent_name: String,
     slice_id: String,
+    /// Run-checkpoint scope that owns this slice, relative to
+    /// `.exo/tl-loop`: the root run is `["root"]`, a sub-TL stage `stage` is
+    /// `["root", "stage"]`. Durable slice status is read from exactly this
+    /// checkpoint, never guessed from a branch name.
+    run_scope: Vec<String>,
     identity_worktree: PathBuf,
     worktree: PathBuf,
 }
@@ -159,6 +164,30 @@ impl OrderedIdentityState {
     }
 }
 
+/// The slice status recorded in the run checkpoint this plan is about to
+/// discard. Only a durable checkpoint can prove a stage was operator-skipped
+/// or a leaf was merged; an unreadable or absent checkpoint is `Unknown` so
+/// every protective gate keeps refusing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DurableSliceState {
+    #[default]
+    Unknown,
+    Skipped,
+    Merged,
+    Other,
+}
+
+impl DurableSliceState {
+    fn from_status(status: Option<&str>) -> Self {
+        match status {
+            Some("skipped") => Self::Skipped,
+            Some("merged") => Self::Merged,
+            Some(_) => Self::Other,
+            None => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OrderedBranchObservation {
     branch_exists: bool,
@@ -169,6 +198,7 @@ struct OrderedBranchObservation {
     attached_worktree: Option<PathBuf>,
     dirty_worktree: bool,
     live_invocation: bool,
+    durable_slice: DurableSliceState,
     unique_commits: Option<u64>,
     publications: Vec<u64>,
     protected_publications: Vec<u64>,
@@ -450,7 +480,7 @@ fn ordered_branch_action(
         observation: observation.clone(),
         action: OrderedBranchAction::Preserve(reason.to_owned()),
     };
-    if observation.live_invocation {
+    if observation.live_invocation && observation.durable_slice != DurableSliceState::Skipped {
         return Some(preserve("live ordered controller invocation"));
     }
     if observation.dirty_worktree {
@@ -541,6 +571,7 @@ fn collect_ordered_branch_specs(
     parent_branch: &str,
     parent_agent: &str,
     parent_worktree: &Path,
+    run_scope: &[String],
     specs: &mut Vec<OrderedBranchSpec>,
 ) -> Result<()> {
     let Some(entries) = plan.get("sub_tls").and_then(Value::as_array) else {
@@ -572,6 +603,7 @@ fn collect_ordered_branch_specs(
             parent_agent: parent_agent.to_owned(),
             agent_name: agent_name.to_owned(),
             slice_id: name.to_owned(),
+            run_scope: run_scope.to_vec(),
             identity_worktree: worktree.clone(),
             worktree: worktree.clone(),
         });
@@ -584,7 +616,19 @@ fn collect_ordered_branch_specs(
             }
             Value::Object(inline)
         });
-        collect_ordered_branch_specs(project_dir, &nested, &branch, agent_name, &worktree, specs)?;
+        // A stage's own children are sliced in that stage's checkpoint, whose
+        // run id is the stage name.
+        let mut child_scope = run_scope.to_vec();
+        child_scope.push(name.to_owned());
+        collect_ordered_branch_specs(
+            project_dir,
+            &nested,
+            &branch,
+            agent_name,
+            &worktree,
+            &child_scope,
+            specs,
+        )?;
     }
     Ok(())
 }
@@ -623,6 +667,7 @@ fn ordered_branch_specs(project_dir: &Path) -> Result<Vec<OrderedBranchSpec>> {
         &root_branch,
         "root",
         &project_dir.join(".exo/worktrees"),
+        &["root".to_owned()],
         &mut specs,
     )?;
     specs.sort_by(|left, right| {
@@ -731,6 +776,98 @@ fn ordered_identity_state(
         .unwrap_or(OrderedIdentityState::Mismatched))
 }
 
+/// The exact run checkpoint that owns a slice, relative to `.exo/tl-loop`.
+fn run_checkpoint_path(project_dir: &Path, run_scope: &[String]) -> PathBuf {
+    let mut path = project_dir.join(".exo/tl-loop");
+    for segment in run_scope {
+        path.push(segment);
+    }
+    path.push("run.json");
+    path
+}
+
+fn checkpoint_slice_status(path: &Path, slice_id: &str) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let document = serde_json::from_slice::<Value>(&bytes).ok()?;
+    document
+        .get("slices")?
+        .get(slice_id)?
+        .get("status")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn durable_ordered_slice_state(project_dir: &Path, spec: &OrderedBranchSpec) -> DurableSliceState {
+    let path = run_checkpoint_path(project_dir, &spec.run_scope);
+    DurableSliceState::from_status(checkpoint_slice_status(&path, &spec.slice_id).as_deref())
+}
+
+/// Does this slice record describe the leaf publication? A publication is only
+/// accounted for by a slice that agrees on the branch, the slice id when the
+/// record carries one, and the published PR number. A slice without that PR
+/// number is not proof, so it does not count.
+fn slice_record_matches_publication(slice: &Value, publication: &PublishedHead) -> bool {
+    if slice.get("branch").and_then(Value::as_str) != Some(publication.head_branch.as_str()) {
+        return false;
+    }
+    if let Some(slice_id) = publication.slice_id.as_deref() {
+        if slice.get("id").and_then(Value::as_str) != Some(slice_id) {
+            return false;
+        }
+    }
+    slice.get("pr_number").and_then(Value::as_u64) == Some(publication.pr_number)
+}
+
+fn collect_checkpoint_documents(root: &Path, documents: &mut Vec<Value>) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            collect_checkpoint_documents(&entry.path(), documents);
+        } else if entry.file_name() == "run.json" {
+            if let Ok(bytes) = std::fs::read(entry.path()) {
+                if let Ok(document) = serde_json::from_slice::<Value>(&bytes) {
+                    documents.push(document);
+                }
+            }
+        }
+    }
+}
+
+/// A leaf publication is accounted for only when every current-run slice
+/// record that describes it says `merged`. Conflicting or partial evidence is
+/// `Unknown`, which keeps the missing-identity gate refusing.
+fn durable_leaf_slice_state(project_dir: &Path, publication: &PublishedHead) -> DurableSliceState {
+    let mut documents = Vec::new();
+    collect_checkpoint_documents(&project_dir.join(".exo/tl-loop/root"), &mut documents);
+    let mut statuses = Vec::new();
+    for document in &documents {
+        let Some(slices) = document.get("slices").and_then(Value::as_object) else {
+            continue;
+        };
+        for slice in slices.values() {
+            if slice_record_matches_publication(slice, publication) {
+                statuses.push(DurableSliceState::from_status(
+                    slice.get("status").and_then(Value::as_str),
+                ));
+            }
+        }
+    }
+    if statuses.is_empty() {
+        return DurableSliceState::Unknown;
+    }
+    let first = statuses[0];
+    if statuses.iter().all(|status| *status == first) {
+        first
+    } else {
+        DurableSliceState::Unknown
+    }
+}
+
 async fn inspect_ordered_branch(
     project_dir: &Path,
     spec: OrderedBranchSpec,
@@ -770,6 +907,7 @@ async fn inspect_ordered_branch(
     let live_invocation = read_invocation_conservatively(&agent_dir)
         .await
         .is_some_and(|invocation| invocation.is_live());
+    let durable_slice = durable_ordered_slice_state(project_dir, &spec);
     let observation = OrderedBranchObservation {
         branch_exists,
         agent_dir_exists: agent_dir.exists(),
@@ -779,6 +917,7 @@ async fn inspect_ordered_branch(
         attached_worktree,
         dirty_worktree: worktree_exists && worktree_is_dirty(&spec.worktree),
         live_invocation,
+        durable_slice,
         unique_commits,
         publications: branch_publications,
         protected_publications,
@@ -889,6 +1028,7 @@ fn leaf_identity_mismatch(
     project_dir: &Path,
     publication: &PublishedHead,
     branch: &str,
+    durable_slice: DurableSliceState,
 ) -> Option<String> {
     let Some(agent) = publication
         .author_agent
@@ -901,8 +1041,16 @@ fn leaf_identity_mismatch(
         .join(".exo/agents")
         .join(agent)
         .join("identity.json");
-    let Ok(contents) = std::fs::read_to_string(&path) else {
-        return Some("durable leaf identity is missing".to_owned());
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        // A merged leaf is fully accounted for by the durable run state and
+        // the retained base ref, so its missing identity cannot lose
+        // unpublished work. Any other missing identity still gates.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (durable_slice != DurableSliceState::Merged)
+                .then(|| "durable leaf identity is missing".to_owned());
+        }
+        Err(_) => return Some("durable leaf identity is unreadable".to_owned()),
     };
     let Ok(value) = serde_json::from_str::<Value>(&contents) else {
         return Some("durable leaf identity is unreadable".to_owned());
@@ -1006,7 +1154,9 @@ async fn leaf_branch_cleanups(
         let is_protected = protected
             .iter()
             .any(|item| item.number == publication.pr_number);
-        let mut preserve_reason = leaf_identity_mismatch(project_dir, publication, branch);
+        let durable_slice = durable_leaf_slice_state(project_dir, publication);
+        let mut preserve_reason =
+            leaf_identity_mismatch(project_dir, publication, branch, durable_slice);
         if preserve_reason.is_none() && worktree_unverifiable {
             preserve_reason = Some(
                 "leaf worktree is not registered with git; dirty state cannot be verified"
@@ -2275,7 +2425,12 @@ async fn destroy_recreate_resources(
                         branch.branch
                     )
                 })?;
-            if let Some(reason) = leaf_identity_mismatch(project_dir, publication, &branch.branch) {
+            if let Some(reason) = leaf_identity_mismatch(
+                project_dir,
+                publication,
+                &branch.branch,
+                durable_leaf_slice_state(project_dir, publication),
+            ) {
                 anyhow::bail!("leaf branch cleanup gate for {}: {reason}", branch.branch);
             }
             if let Some((client, repo)) = client.as_deref().zip(repo.as_ref()) {
@@ -11819,6 +11974,7 @@ mod tests {
             },
             agent_name: agent_name.to_owned(),
             slice_id: agent_name.to_owned(),
+            run_scope: vec!["root".to_owned()],
             identity_worktree: worktree.clone(),
             worktree,
         }
@@ -11837,6 +11993,7 @@ mod tests {
             attached_worktree: None,
             dirty_worktree: false,
             live_invocation: false,
+            durable_slice: DurableSliceState::Unknown,
             unique_commits,
             publications: Vec::new(),
             protected_publications: Vec::new(),
@@ -11899,6 +12056,91 @@ mod tests {
             Some("durable identity does not match the same-plan owner")
         );
         assert!(cleanup.render().contains("preserve [GATE:"));
+    }
+
+    #[test]
+    fn live_invocation_of_an_unskipped_stage_is_still_preserved() {
+        for durable_slice in [
+            DurableSliceState::Unknown,
+            DurableSliceState::Other,
+            DurableSliceState::Merged,
+        ] {
+            let mut observation = ordered_test_observation(OrderedIdentityState::Matching, Some(0));
+            observation.live_invocation = true;
+            observation.durable_slice = durable_slice;
+            let cleanup = ordered_branch_action(
+                ordered_test_spec("main.stage", "main", "stage"),
+                observation,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(
+                cleanup.gate(),
+                Some("live ordered controller invocation"),
+                "only a durably skipped slice may ignore a live invocation ({durable_slice:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn skipped_stage_keeps_commit_and_dirty_worktree_gates() {
+        let mut unverified = ordered_test_observation(OrderedIdentityState::Matching, Some(1));
+        unverified.live_invocation = true;
+        unverified.durable_slice = DurableSliceState::Skipped;
+        let cleanup = ordered_branch_action(
+            ordered_test_spec("main.stage", "main", "stage"),
+            unverified,
+            &[],
+        )
+        .unwrap();
+        assert!(cleanup
+            .gate()
+            .is_some_and(|gate| gate.contains("unique commits")));
+
+        let mut dirty = ordered_test_observation(OrderedIdentityState::Matching, Some(0));
+        dirty.live_invocation = true;
+        dirty.durable_slice = DurableSliceState::Skipped;
+        dirty.dirty_worktree = true;
+        let cleanup =
+            ordered_branch_action(ordered_test_spec("main.stage", "main", "stage"), dirty, &[])
+                .unwrap();
+        assert_eq!(cleanup.gate(), Some("dirty ordered controller worktree"));
+    }
+
+    #[test]
+    fn durable_ordered_slice_state_reads_the_exact_run_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        write_durable_run_slices(
+            temp.path(),
+            &["root"],
+            serde_json::json!({
+                "inner": {"id": "inner", "status": "merged"},
+                "outer": {"id": "outer", "status": "merged"}
+            }),
+        );
+        write_durable_run_slices(
+            temp.path(),
+            &["root", "outer"],
+            serde_json::json!({
+                "inner": {"id": "inner", "status": "skipped"}
+            }),
+        );
+        let mut spec = ordered_test_spec("main.outer.inner", "main.outer", "inner");
+        spec.slice_id = "inner".to_owned();
+        spec.run_scope = vec!["root".to_owned(), "outer".to_owned()];
+
+        assert_eq!(
+            durable_ordered_slice_state(temp.path(), &spec),
+            DurableSliceState::Skipped,
+            "a nested slice must be read from its own run checkpoint"
+        );
+
+        spec.run_scope = vec!["root".to_owned()];
+        assert_eq!(
+            durable_ordered_slice_state(temp.path(), &spec),
+            DurableSliceState::Merged,
+            "a same-named slice in another scope must not be borrowed"
+        );
     }
 
     #[test]
@@ -11973,6 +12215,26 @@ mod tests {
         write_published_heads(project_dir, std::slice::from_ref(publication));
     }
 
+    /// Write one durable run checkpoint so gate derivation can be exercised
+    /// against the same state the Python controller persists.
+    fn write_durable_run_slices(project_dir: &Path, run_scope: &[&str], slices: serde_json::Value) {
+        let mut dir = project_dir.join(".exo/tl-loop");
+        for segment in run_scope {
+            dir.push(segment);
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let document = serde_json::json!({
+            "run_id": run_scope.last().copied().unwrap_or("root"),
+            "fsm": {"phase": "tl_running"},
+            "slices": slices,
+        });
+        std::fs::write(
+            dir.join("run.json"),
+            serde_json::to_string_pretty(&document).unwrap(),
+        )
+        .unwrap();
+    }
+
     fn write_published_heads(project_dir: &Path, publications: &[PublishedHead]) {
         let dir = project_dir.join(".exo");
         std::fs::create_dir_all(&dir).unwrap();
@@ -11994,6 +12256,7 @@ mod tests {
             parent_branch: "main".to_owned(),
             parent_agent: "root".to_owned(),
             slice_id: agent_name.clone(),
+            run_scope: vec!["root".to_owned()],
             identity_worktree: project_dir.join(".exo/worktrees").join(&agent_name),
             worktree: project_dir.join(".exo/worktrees").join(&agent_name),
             agent_name,
@@ -12120,6 +12383,7 @@ mod tests {
             parent_agent: "root".to_owned(),
             agent_name: "stage".to_owned(),
             slice_id: "stage".to_owned(),
+            run_scope: vec!["root".to_owned()],
             identity_worktree: temp.path().join(".exo/worktrees/stage"),
             worktree: temp.path().join(".exo/worktrees/stage"),
         };
@@ -12181,6 +12445,7 @@ mod tests {
             parent_agent: "root".to_owned(),
             agent_name: "first".to_owned(),
             slice_id: "first".to_owned(),
+            run_scope: vec!["root".to_owned()],
             identity_worktree: temp.path().join(".exo/worktrees/first"),
             worktree: temp.path().join(".exo/worktrees/first"),
         };
@@ -12190,6 +12455,7 @@ mod tests {
             parent_agent: "root".to_owned(),
             agent_name: "second".to_owned(),
             slice_id: "second".to_owned(),
+            run_scope: vec!["root".to_owned()],
             identity_worktree: temp.path().join(".exo/worktrees/second"),
             worktree: temp.path().join(".exo/worktrees/second"),
         };
@@ -12247,6 +12513,7 @@ mod tests {
             parent_agent: "root".to_owned(),
             agent_name: "stage".to_owned(),
             slice_id: "stage".to_owned(),
+            run_scope: vec!["root".to_owned()],
             identity_worktree: temp.path().join(".exo/worktrees/stage"),
             worktree: temp.path().join(".exo/worktrees/stage"),
         };
@@ -12307,6 +12574,105 @@ mod tests {
         assert_eq!(plan.ordered_branches[0].spec.branch, "main.stage");
         assert_eq!(plan.ordered_branches[0].action, OrderedBranchAction::Remove);
         assert!(plan.render().contains("main.stage -> remove"));
+    }
+
+    #[tokio::test]
+    async fn recreate_ignores_stale_live_invocation_for_durably_skipped_stage() {
+        let temp = init_ordered_repo();
+        let plan_path = temp.path().join(".exo/tl-loop/plan.snapshot");
+        std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &plan_path,
+            br#"{"plan":{"sub_tls":[{"name":"stage","order":1,"plan":{}}]}}"#,
+        )
+        .unwrap();
+        write_durable_run_slices(
+            temp.path(),
+            &["root"],
+            serde_json::json!({
+                "stage": {"id": "stage", "status": "skipped", "branch": "main.stage"}
+            }),
+        );
+        let spec = ordered_repo_spec(temp.path(), "main.stage");
+        write_matching_ordered_identity(temp.path(), &spec);
+        let agent_dir = temp.path().join(".exo/agents/stage");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        exomonad_core::services::agent_control::start_invocation(
+            &agent_dir,
+            AgentType::Codex,
+            exomonad_core::services::agent_control::InvocationTrigger::Spawn,
+            exomonad_core::domain::RoutingInfo::window(
+                exomonad_core::services::tmux_ipc::WindowId::parse("@42").unwrap(),
+            ),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let plan = build_recreate_plan(temp.path(), &Config::default(), false)
+            .await
+            .unwrap();
+
+        assert_eq!(plan.ordered_branches.len(), 1);
+        assert!(
+            plan.ordered_branches[0].observation.live_invocation,
+            "the fixture must reproduce a stale live invocation record"
+        );
+        assert_eq!(
+            plan.ordered_branches[0].action,
+            OrderedBranchAction::Remove,
+            "{}",
+            plan.render()
+        );
+        assert!(plan.render().contains("main.stage -> remove"));
+    }
+
+    #[tokio::test]
+    async fn recreate_still_gates_live_invocation_for_a_durably_running_stage() {
+        let temp = init_ordered_repo();
+        let plan_path = temp.path().join(".exo/tl-loop/plan.snapshot");
+        std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &plan_path,
+            br#"{"plan":{"sub_tls":[{"name":"stage","order":1,"plan":{}}]}}"#,
+        )
+        .unwrap();
+        write_durable_run_slices(
+            temp.path(),
+            &["root"],
+            serde_json::json!({
+                "stage": {"id": "stage", "status": "spawned", "branch": "main.stage"}
+            }),
+        );
+        let spec = ordered_repo_spec(temp.path(), "main.stage");
+        write_matching_ordered_identity(temp.path(), &spec);
+        let agent_dir = temp.path().join(".exo/agents/stage");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        exomonad_core::services::agent_control::start_invocation(
+            &agent_dir,
+            AgentType::Codex,
+            exomonad_core::services::agent_control::InvocationTrigger::Spawn,
+            exomonad_core::domain::RoutingInfo::window(
+                exomonad_core::services::tmux_ipc::WindowId::parse("@42").unwrap(),
+            ),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let plan = build_recreate_plan(temp.path(), &Config::default(), false)
+            .await
+            .unwrap();
+
+        assert_eq!(plan.ordered_branches.len(), 1);
+        assert_eq!(
+            plan.ordered_branches[0].gate(),
+            Some("live ordered controller invocation"),
+            "{}",
+            plan.render()
+        );
     }
 
     fn test_leaf_publication(branch: &str, head_sha: &str) -> PublishedHead {
@@ -12797,6 +13163,7 @@ mod tests {
                 parent_agent: "root".to_owned(),
                 agent_name: "stage".to_owned(),
                 slice_id: "stage".to_owned(),
+                run_scope: vec!["root".to_owned()],
                 identity_worktree: project.join(".exo/agents/stage"),
                 worktree: project.join(".exo/worktrees/stage"),
             },
@@ -12897,6 +13264,108 @@ mod tests {
         assert!(
             matches!(leaves[0].action, OrderedBranchAction::Preserve(_)),
             "a missing durable identity must gate destructive cleanup"
+        );
+    }
+
+    #[tokio::test]
+    async fn recreate_allows_missing_identity_for_durably_merged_leaf() {
+        let (_temp, project, _remote, head_sha) = setup_leaf_fixture();
+        std::fs::remove_file(project.join(".exo/agents/leaf/identity.json")).unwrap();
+        write_durable_run_slices(
+            &project,
+            &["root"],
+            serde_json::json!({
+                "leaf": {
+                    "id": "leaf",
+                    "status": "merged",
+                    "branch": "main.leaf",
+                    "pr_number": 44
+                }
+            }),
+        );
+        let publication = test_leaf_publication("main.leaf", &head_sha);
+
+        let leaves = leaf_branch_cleanups(&project, &[publication], &[], &HashSet::new(), None)
+            .await
+            .unwrap();
+
+        assert_eq!(leaves.len(), 1);
+        assert_eq!(
+            leaves[0].action,
+            OrderedBranchAction::Remove,
+            "{}",
+            leaves[0].render()
+        );
+        let rendered = leaf_plan(leaves).render();
+        assert!(
+            rendered.contains("main.leaf -> remove"),
+            "the dry-run plan must report the same decision: {rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn recreate_gates_missing_identity_for_unmerged_durable_leaf() {
+        let (_temp, project, _remote, head_sha) = setup_leaf_fixture();
+        std::fs::remove_file(project.join(".exo/agents/leaf/identity.json")).unwrap();
+        write_durable_run_slices(
+            &project,
+            &["root"],
+            serde_json::json!({
+                "leaf": {
+                    "id": "leaf",
+                    "status": "in_review",
+                    "branch": "main.leaf",
+                    "pr_number": 44
+                }
+            }),
+        );
+        let publication = test_leaf_publication("main.leaf", &head_sha);
+
+        let leaves = leaf_branch_cleanups(&project, &[publication], &[], &HashSet::new(), None)
+            .await
+            .unwrap();
+
+        assert_eq!(leaves.len(), 1);
+        assert_eq!(
+            leaves[0].gate(),
+            Some("durable leaf identity is missing"),
+            "only a durably merged leaf may skip the identity gate"
+        );
+    }
+
+    #[test]
+    fn durable_leaf_slice_state_requires_unanimous_merged_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let publication = test_leaf_publication("main.leaf", "head-a");
+        write_durable_run_slices(
+            temp.path(),
+            &["root"],
+            serde_json::json!({
+                "leaf": {
+                    "id": "leaf",
+                    "status": "merged",
+                    "branch": "main.leaf",
+                    "pr_number": 44
+                }
+            }),
+        );
+        write_durable_run_slices(
+            temp.path(),
+            &["root", "stage-a"],
+            serde_json::json!({
+                "leaf": {
+                    "id": "leaf",
+                    "status": "in_review",
+                    "branch": "main.leaf",
+                    "pr_number": 44
+                }
+            }),
+        );
+
+        assert_eq!(
+            durable_leaf_slice_state(temp.path(), &publication),
+            DurableSliceState::Unknown,
+            "conflicting durable evidence must fail closed"
         );
     }
 

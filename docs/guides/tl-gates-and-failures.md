@@ -210,6 +210,19 @@ below can release without rewriting the skip decision.
    `test_plan_validation_binds_the_same_issue_in_a_new_manifest` in
    `tl_loop/tests/test_skip_policy_end_to_end.py`.
 
+4. **Retire the old run when its plan is finished.** `exomonad init
+   --recreate-dry-run` shows the destruction plan, and `exomonad init --recreate
+   --confirm-recreate` performs it. You do not need to archive `.exo/tl-loop`
+   state by hand first. Recreate reads the durable run checkpoints: an
+   invocation that still reads `running` for a durably `skipped` stage is stale
+   and does not gate cleanup, and a durably `merged` leaf does not gate cleanup
+   when its `.exo/agents/<agent>/identity.json` is already gone. Everything
+   else still protects: a live invocation for a non-skipped stage, a live
+   server or controller that cannot be stopped, an ordered branch with
+   unverified unique commits, a dirty worktree, a missing identity for a leaf
+   that is not durably merged, and protected PRs. `--force-recreate` is only for
+   protected PRs; it does not override those gates.
+
 There is no in-manifest rebind. Within one manifest an issue id is bound to one
 node, so a replacement node cannot claim the skipped node's
 `chainlink_issue_id`; `test_g_reusing_the_replaced_issue_binding_is_refused` in

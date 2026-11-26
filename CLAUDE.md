@@ -154,6 +154,16 @@ python3 ~/.exo/tl_loop.pyz status --project-root .
 python3 ~/.exo/tl_loop.pyz gate --project-root . --run-id root --name <gate> --approve
 ```
 
+This is also the supported way to retire a run whose plan is finished because a
+stage was operator-skipped. Branch cleanup derives from the durable run
+checkpoints, so a `running` invocation record for a durably `skipped` slice is
+stale and does not gate cleanup, and a durably `merged` leaf does not gate on a
+missing `.exo/agents/<agent>/identity.json`. Recreate still refuses a live
+invocation for a non-skipped slice, a live server/controller it cannot stop,
+unverified unique commits, dirty worktrees, a missing identity for a leaf that
+is not durably merged, and protected PRs without `--force-recreate`.
+`--recreate-dry-run` reports the same decisions.
+
 The controller waits for `.exo/tl-loop/plan.json` when no structured
 `initial_prompt` is configured. A plan document contains a `plan` object with
 `workers`, `leaves`, and/or `sub_tls`; legacy natural-language TL prompts are

@@ -24,6 +24,38 @@ and the run checkpoint. In this surface-only phase, omitting a mode retains the
 explicit destruction-plan confirmation. tl_loop status reports the recorded
 mode alongside the durable state.
 
+**Retiring a run with an operator-skipped stage.** `exomonad init --recreate
+--confirm-recreate` is the supported way to replace a run whose plan is finished
+because a stage was operator-skipped (including a `--dependency-policy block`
+hold that leaves the run in `tl_running`). Use `--recreate-dry-run` first to
+inspect exactly what will be removed. Branch cleanup derives its decisions from
+the durable run checkpoints under `.exo/tl-loop/<run-scope>/run.json`, not from
+an invocation file alone:
+
+- An invocation record that still reads `running` for a slice whose durable
+  status is `skipped` is stale by construction: the controller never launches a
+  skipped stage again, so recreate does not treat it as live.
+- A leaf whose durable slice status is `merged` is accounted for by that
+  checkpoint and the retained base ref. Its missing
+  `.exo/agents/<agent>/identity.json` cannot orphan unpublished work, so it does
+  not block cleanup.
+
+Those are the only two relaxations. Recreate still refuses (or, for a live
+server, stops it first and refuses if it cannot) when:
+
+- an invocation for a slice that is not durably `skipped` is live;
+- a server or controller is still live and cannot be stopped;
+- an ordered branch has unverified or non-zero unique commits, a dirty
+  worktree, a mismatched identity, or ownership it cannot prove;
+- a leaf branch has a dirty or unverifiable worktree, a head that no longer
+  matches the recorded publication, or a missing identity when its durable
+  slice is not `merged`;
+- PRs are protected and `--force-recreate` was not supplied;
+- pending human gates exist and `--allow-pending-gate` was not supplied.
+
+`--recreate-dry-run` builds the same plan and therefore reports the same
+remove/preserve decision for each branch.
+
 When continuing, ExoMonad compares .exo/tl-loop/plan.json byte-for-byte with
 the immutable .exo/tl-loop/plan.snapshot recorded at session creation. Plan
 drift is rejected before orchestration resumes. Existing agent directories are
