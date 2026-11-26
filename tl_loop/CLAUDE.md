@@ -224,6 +224,14 @@ active root directory to a top-level sibling named `root.invalid-*`, so the
 predecessor root checkpoint and every nested child checkpoint stay readable as
 archived evidence.
 
+Operator repair tooling saves diagnostic snapshots beneath the reserved
+top-level `repair-backups` directory
+(`.exo/tl-loop/repair-backups/<snapshot>/`). That tree and every
+`root.invalid-*` archive are copies, not live owners. The worktree-claim scan
+excludes checkpoints beneath both through one shared predicate, and
+`repair-backups` itself is reserved so `create` refuses it as a run id and no
+live run can hide behind the exclusion.
+
 A spawn row that carries no `controller_epoch` is classified as historical only
 when every intent it names is a `dispatch_intent_id` recorded by an archived
 checkpoint whose `run_id` is the current run. The row is retained in the audit
@@ -1412,9 +1420,14 @@ PRs.
 Branches use the coordinate form `{parent}.{name}`. A child PR targets its
 parent branch, recorded as the child slice `base_ref`. Run state records the
 owner branch, owner worktree, parent lineage, and recursion depth. Creating a
-live run that claims an already-owned worktree fails closed. `max_depth` parks
-the attempted recursive slice with `schedule_deadlock` and raises
-`DepthLimitExceeded`.
+live run that claims an already-owned worktree fails closed. The claim scan
+walks only the active run forest: it skips checkpoints beneath a top-level
+`root.invalid-*` recreate archive or the reserved top-level `repair-backups`
+operator snapshot tree, while a genuine active sibling, child, or nested run
+that claims the same worktree is still refused. A claimant the scan can return
+is therefore always a live checkpoint, so the refusal message needs no backup-
+or archive-specific branch. `max_depth` parks the attempted recursive slice
+with `schedule_deadlock` and raises `DepthLimitExceeded`.
 
 Ledger readers may set `scope_run_id` and `scope_agent_id`. An agent scope
 includes the agent's own events and its directly spawned children, so a root

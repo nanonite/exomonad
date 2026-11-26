@@ -64,7 +64,11 @@ from tl_loop.fsm.scope import (
 from tl_loop.fsm.scope_events import ScopeRole
 from tl_loop.fsm.scope_projection import phase_tag as canonical_phase_tag
 from tl_loop.ordered import ChildRecoverySummary, IntegrationLifecycle, SubTLLifecycle
-from tl_loop.run_ids import ARCHIVED_ROOT_PREFIX, uses_reserved_archive_prefix
+from tl_loop.run_ids import (
+    ARCHIVED_ROOT_PREFIX,
+    REPAIR_BACKUP_DIRECTORY,
+    uses_reserved_archive_prefix,
+)
 
 from .aggregate_approval import validate_receipt_document
 from .lock import RunLock
@@ -1885,10 +1889,11 @@ def _iter_active_run_checkpoints(root_dir: Path, target: Path) -> Iterator[Path]
     """Yield only checkpoints that belong to the active run forest.
 
     A confirmed recreate archives the whole active root directory beneath the
-    TL-loop root as ``root.invalid-<timestamp>``. Those checkpoints are
-    immutable diagnostic evidence, not live worktree owners, so the claim scan
-    must exclude every checkpoint beneath them while still detecting collisions
-    among active root, child, sibling, and nested runs.
+    TL-loop root as ``root.invalid-<timestamp>``. Operator repair tooling saves
+    diagnostic snapshots beneath the reserved top-level ``repair-backups``
+    directory. Both are immutable evidence, not live worktree owners, so the
+    claim scan must exclude every checkpoint beneath them while still detecting
+    collisions among active root, child, sibling, and nested runs.
     """
     forest_root = _active_forest_root(root_dir)
     if not forest_root.exists():
@@ -1897,7 +1902,7 @@ def _iter_active_run_checkpoints(root_dir: Path, target: Path) -> Iterator[Path]
     for candidate in forest_root.rglob("run.json"):
         if candidate == target_checkpoint:
             continue
-        if _lives_in_archived_root(candidate, forest_root):
+        if _lives_in_archived_or_backup_tree(candidate, forest_root):
             continue
         yield candidate
 
@@ -1921,15 +1926,21 @@ def _active_forest_root(root_dir: Path) -> Path:
     return directory
 
 
-def _lives_in_archived_root(candidate: Path, forest_root: Path) -> bool:
-    """Return True only inside a top-level ``root.invalid-*`` archive.
+def _lives_in_archived_or_backup_tree(candidate: Path, forest_root: Path) -> bool:
+    """Return True only inside a documented top-level archive or backup tree.
 
-    Archives are direct children of the TL-loop root (the active forest root).
-    An active run whose *nested* name resembles an archive therefore stays in
-    the forest and still blocks duplicate ownership.
+    ``root.invalid-*`` recreate archives and the reserved ``repair-backups``
+    operator snapshot directory are direct children of the TL-loop root (the
+    active forest root). An active run whose *nested* name resembles either
+    location therefore stays in the forest and still blocks duplicate
+    ownership.
     """
     return any(
-        ancestor.parent == forest_root and ancestor.name.startswith(ARCHIVED_ROOT_PREFIX)
+        ancestor.parent == forest_root
+        and (
+            ancestor.name.startswith(ARCHIVED_ROOT_PREFIX)
+            or ancestor.name == REPAIR_BACKUP_DIRECTORY
+        )
         for ancestor in candidate.parents
     )
 
@@ -2036,6 +2047,10 @@ def _validate_run_id(run_id: str) -> None:
     if uses_reserved_archive_prefix(run_id):
         raise ValueError(
             f"run_id must not use the reserved recreate-archive prefix {ARCHIVED_ROOT_PREFIX!r}"
+        )
+    if run_id == REPAIR_BACKUP_DIRECTORY:
+        raise ValueError(
+            f"run_id must not use the reserved repair-backup directory {REPAIR_BACKUP_DIRECTORY!r}"
         )
 
 

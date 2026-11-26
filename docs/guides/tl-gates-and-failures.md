@@ -213,15 +213,20 @@ below can release without rewriting the skip decision.
 4. **Retire the old run when its plan is finished.** `exomonad init
    --recreate-dry-run` shows the destruction plan, and `exomonad init --recreate
    --confirm-recreate` performs it. You do not need to archive `.exo/tl-loop`
-   state by hand first. Recreate reads the durable run checkpoints: an
-   invocation that still reads `running` for a durably `skipped` stage is stale
-   and does not gate cleanup, and a durably `merged` leaf does not gate cleanup
-   when its `.exo/agents/<agent>/identity.json` is already gone. Everything
-   else still protects: a live invocation for a non-skipped stage, a live
-   server or controller that cannot be stopped, an ordered branch with
-   unverified unique commits, a dirty worktree, a missing identity for a leaf
-   that is not durably merged, and protected PRs. `--force-recreate` is only for
-   protected PRs; it does not override those gates.
+   state by hand first. Operator repair copies belong under
+   `.exo/tl-loop/repair-backups/<snapshot>/`; like `root.invalid-*` recreate
+   archives, that tree is diagnostic evidence, so the worktree-claim scan
+   ignores checkpoints beneath it and an old copy that still reads `tl_running`
+   cannot block a new run. A genuine active sibling or nested checkpoint that
+   claims the same worktree is still refused. Recreate reads the durable run
+   checkpoints: an invocation that still reads `running` for a durably `skipped`
+   stage is stale and does not gate cleanup, and a durably `merged` leaf does
+   not gate cleanup when its `.exo/agents/<agent>/identity.json` is already
+   gone. Everything else still protects: a live invocation for a non-skipped
+   stage, a live server or controller that cannot be stopped, an ordered branch
+   with unverified unique commits, a dirty worktree, a missing identity for a
+   leaf that is not durably merged, and protected PRs. `--force-recreate` is
+   only for protected PRs; it does not override those gates.
 
 There is no in-manifest rebind. Within one manifest an issue id is bound to one
 node, so a replacement node cannot claim the skipped node's

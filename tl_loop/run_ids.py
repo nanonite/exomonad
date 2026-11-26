@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 ARCHIVED_ROOT_PREFIX = "root.invalid-"
+REPAIR_BACKUP_DIRECTORY = "repair-backups"
 
 
 def uses_reserved_archive_prefix(name: object) -> bool:

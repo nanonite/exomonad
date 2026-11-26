@@ -56,6 +56,13 @@ server, stops it first and refuses if it cannot) when:
 `--recreate-dry-run` builds the same plan and therefore reports the same
 remove/preserve decision for each branch.
 
+Recreate archives (`root.invalid-*`) and operator repair snapshots under
+`.exo/tl-loop/repair-backups/<snapshot>/` are diagnostic evidence. The
+worktree-claim scan ignores both trees, so a copied checkpoint that still reads
+`tl_running` does not block a new run; an active sibling or nested run claiming
+the same worktree still fails closed. `repair-backups` is reserved and cannot be
+used as a run id.
+
 When continuing, ExoMonad compares .exo/tl-loop/plan.json byte-for-byte with
 the immutable .exo/tl-loop/plan.snapshot recorded at session creation. Plan
 drift is rejected before orchestration resumes. Existing agent directories are
