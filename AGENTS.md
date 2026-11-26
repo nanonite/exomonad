@@ -206,6 +206,9 @@ See `.chainlink/rules/rust.md` for full standards. Key rules:
 
 ## 7. Workflow (Priority 3)
 
+- Place temporary scaffolds, logs, and test work directories under `/tmp` or the
+  workspace, not in new `tmp-*` directories under the home directory. Keep
+  evidence needed beyond temporary cleanup in the workspace.
 - Write code, don't narrate. Skip "Here is the code" / "Let me..." / "I'll now..."
 - Brief explanations only when the code isn't self-explanatory.
 - For implementations >500 lines: create parent issue + subissues, work incrementally.
