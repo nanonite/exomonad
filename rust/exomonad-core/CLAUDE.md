@@ -550,12 +550,15 @@ Measured per-invocation usage is additive on the same record and on the
 total_tokens }`. It is written only from an authoritative source the harness
 produced for this exact invocation. A one-shot Claude agent is launched with
 `claude -p --output-format json` and its stdout is captured into the
-invocation's own `.exo/agents/<agent>/usage.json`; the finish path reads that
-file under a 1 MiB bound and a 500 ms timeout, sums `input_tokens` with
+invocation's own `.exo/agents/<agent>/usage.json` through `tee`, so the same
+envelope also stays visible in the pane. The finish path reads that file under
+a 1 MiB bound and a 500 ms timeout, sums `input_tokens` with
 `cache_creation_input_tokens` and `cache_read_input_tokens` plus
-`output_tokens`, consumes the file, and records the result. The one-shot pane
-therefore carries no prose on stdout: the envelope is the invocation's usage
-evidence and the workflow result remains the PR/review/CI outcome.
+`output_tokens`, consumes the file, and records the result. The envelope is
+still the invocation's usage evidence and the workflow result remains the
+PR/review/CI outcome. The agent's exit status is captured inside the `tee`
+pipeline and restored afterwards, because a pipeline otherwise reports tee's
+success for a failed agent.
 
 Codex and OpenCode write the same file through their own hook event, translated
 by `services/agent_control/usage_source.rs`:

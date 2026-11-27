@@ -1629,36 +1629,64 @@ impl<
             format!("{} {}", env_prefix, agent_command)
         };
 
+        // Record the agent's own exit status before any wrapper that replaces
+        // the last command's status. A `tee` pipeline below ends in tee, so the
+        // status capture has to sit inside the pipeline rather than around it;
+        // otherwise a failed agent would be reported as a clean tee exit.
+        let escaped_exit_status_file = env_vars
+            .get("EXOMONAD_INVOCATION_EXIT_FILE")
+            .map(|path| Self::escape_for_shell_command(path));
+        let full_command = if let Some(escaped_path) = escaped_exit_status_file.as_deref() {
+            format!(
+                "{}; status=$?; printf '%s\\n' \"$status\" > {}; exit \"$status\"",
+                full_command, escaped_path
+            )
+        } else {
+            full_command
+        };
+
+        // One-shot Claude writes its JSON usage envelope to stdout. `tee` keeps
+        // that envelope visible in the pane, so the operator still sees the
+        // final answer, while the invocation-owned file stays the authoritative
+        // usage source. The agent status was already captured above; restore it
+        // as this command's status instead of reporting tee's success.
+        let full_command = if writes_claude_usage {
+            let escaped_path = Self::escape_for_shell_command(
+                usage_file.expect("checked when writes_claude_usage is true"),
+            );
+            let teed = format!("{{ {}; }} | tee {}", full_command, escaped_path);
+            match escaped_exit_status_file.as_deref() {
+                Some(escaped_status) => format!(
+                    "{}; status=$(cat {} 2>/dev/null); exit \"${{status:-1}}\"",
+                    teed, escaped_status
+                ),
+                None => teed,
+            }
+        } else {
+            full_command
+        };
+
         // Retire any previous invocation's source before the harness starts, so
         // an absent or failed source can never inherit stale numbers. This runs
         // for every harness that carries the env var; one-shot Claude, the
         // Codex Stop hook, and the OpenCode terminal hook write the file back.
+        // It is deliberately not scoped to Claude alone: since Codex and
+        // OpenCode also own this file, scoping the retirement to Claude would
+        // let a Codex or OpenCode launch inherit the previous invocation's
+        // numbers whenever its own hook reports none.
+        //
+        // The retirement is prepended last and therefore runs before the tee
+        // pipeline starts. Inside it, `rm` and `tee` would run concurrently and
+        // tee could open the file before rm unlinked it, leaving the envelope in
+        // an unlinked inode. For the same reason the redirect this replaced was
+        // already broken: `{ rm -f U; cmd; } > U` opens U first and then deletes
+        // it, so one-shot Claude usage was never actually captured.
         let full_command = if let Some(usage_file) = usage_file {
             let escaped_path = Self::escape_for_shell_command(usage_file);
             format!("rm -f {}; {}", escaped_path, full_command)
         } else {
             full_command
         };
-
-        let full_command = if writes_claude_usage {
-            let escaped_path = Self::escape_for_shell_command(
-                usage_file.expect("checked when writes_claude_usage is true"),
-            );
-            format!("{{ {}; }} > {}", full_command, escaped_path)
-        } else {
-            full_command
-        };
-
-        let full_command =
-            if let Some(exit_status_file) = env_vars.get("EXOMONAD_INVOCATION_EXIT_FILE") {
-                let escaped_path = Self::escape_for_shell_command(exit_status_file);
-                format!(
-                    "{}; status=$?; printf '%s\\n' \"$status\" > {}; exit \"$status\"",
-                    full_command, escaped_path
-                )
-            } else {
-                full_command
-            };
 
         // Wrap in nix develop shell if flake.nix exists in cwd
         let full_command = if cwd.join("flake.nix").exists() {
@@ -7136,8 +7164,140 @@ mod tests {
         assert!(command.contains("--output-format json"));
         assert!(command.contains("rm -f '/tmp/exo-usage.json';"));
         assert!(
-            command.contains("> '/tmp/exo-usage.json'"),
-            "the envelope must be captured in the invocation's own file: {command}"
+            command.contains("| tee '/tmp/exo-usage.json'"),
+            "the envelope must be captured in the invocation's own file while staying visible in the pane: {command}"
+        );
+        assert!(
+            !command.contains("> '/tmp/exo-usage.json'"),
+            "stdout must not be redirected away from the pane: {command}"
+        );
+    }
+
+    #[test]
+    fn test_one_shot_claude_usage_capture_keeps_the_agent_exit_status() {
+        let prompt = Path::new("/tmp/test-prompt.txt");
+        let mut env = HashMap::new();
+        env.insert(
+            "EXOMONAD_INVOCATION_USAGE_FILE".to_string(),
+            "/tmp/exo-usage.json".to_string(),
+        );
+        env.insert(
+            "EXOMONAD_INVOCATION_EXIT_FILE".to_string(),
+            "/tmp/exo-exit".to_string(),
+        );
+        let command = ACS::build_agent_command_with_effort(
+            AgentType::Claude,
+            Some(prompt),
+            None,
+            &env,
+            Path::new("/tmp/test"),
+            None,
+            false,
+            Some("sonnet"),
+            None,
+            super::InvocationMode::OneShot,
+        );
+
+        let exit_capture = command
+            .find("status=$?")
+            .expect("the agent's exit status must be captured");
+        let interposed_tee = command
+            .find("| tee '/tmp/exo-usage.json'")
+            .expect("the envelope must be teed into the usage file");
+        assert!(
+            exit_capture < interposed_tee,
+            "the agent status must be captured inside the tee pipeline, before tee replaces it: {command}"
+        );
+        assert!(
+            command.starts_with("rm -f '/tmp/exo-usage.json'; {"),
+            "the stale source must be retired before the tee pipeline starts, not inside it where rm and tee race: {command}"
+        );
+        assert!(
+            command.contains("status=$(cat '/tmp/exo-exit' 2>/dev/null)"),
+            "the recorded agent status must be restored after the tee pipeline: {command}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_one_shot_claude_usage_capture_executes_with_visible_output_and_exit_status() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let prompt_path = root.path().join("prompt.txt");
+        std::fs::write(&prompt_path, "do the work").expect("prompt file");
+        let usage_path = root.path().join("usage.json");
+        let exit_path = root.path().join("exit_code");
+        let bin_dir = root.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("bin dir");
+        let stub_path = bin_dir.join("claude");
+        std::fs::write(
+            &stub_path,
+            "#!/bin/sh\nprintf '{\"type\":\"result\",\"result\":\"done\"}\\n'\nexit 7\n",
+        )
+        .expect("stub");
+        std::fs::set_permissions(&stub_path, std::fs::Permissions::from_mode(0o755))
+            .expect("stub executable");
+
+        let mut env = HashMap::new();
+        env.insert(
+            "EXOMONAD_INVOCATION_USAGE_FILE".to_string(),
+            usage_path.display().to_string(),
+        );
+        env.insert(
+            "EXOMONAD_INVOCATION_EXIT_FILE".to_string(),
+            exit_path.display().to_string(),
+        );
+        env.insert(
+            "PATH".to_string(),
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        );
+        let command = ACS::build_agent_command_with_effort(
+            AgentType::Claude,
+            Some(prompt_path.as_path()),
+            None,
+            &env,
+            root.path(),
+            None,
+            false,
+            None,
+            None,
+            super::InvocationMode::OneShot,
+        );
+
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&command)
+            .current_dir(root.path())
+            .output()
+            .expect("run composed command");
+
+        let envelope = "{\"type\":\"result\",\"result\":\"done\"}\n";
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            envelope,
+            "the pane must still receive the envelope: {command}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&usage_path).expect("usage file"),
+            envelope,
+            "the invocation-owned file must still receive the envelope"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&exit_path)
+                .expect("exit marker")
+                .trim(),
+            "7",
+            "the exit marker must carry the agent's status, not tee's"
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(7),
+            "the composed command must report the agent's status: {command}"
         );
     }
 
@@ -7172,7 +7332,8 @@ mod tests {
                 "{agent_type:?} has no established usage envelope: {command}"
             );
             assert!(
-                !command.contains("> '/tmp/exo-usage.json'"),
+                !command.contains("> '/tmp/exo-usage.json'")
+                    && !command.contains("| tee '/tmp/exo-usage.json'"),
                 "{agent_type:?} must not claim a usage source: {command}"
             );
             assert!(

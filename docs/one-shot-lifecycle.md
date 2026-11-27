@@ -26,7 +26,7 @@ live invocation, the durable inbox row remains unread for the next `resume_pr`.
 
 | Provider | Authoritative per-invocation source | Recorded |
 | --- | --- | --- |
-| Claude (one-shot) | `claude -p --output-format json` envelope captured from stdout | yes |
+| Claude (one-shot) | `claude -p --output-format json` envelope captured from stdout with `tee`, so it also stays visible in the pane | yes |
 | Codex | last `token_count` `total_token_usage` in the `Stop` hook's rollout transcript | yes |
 | OpenCode | cumulative `session.usage.updated` totals forwarded on the plugin's `Stop` payload | yes |
 | Shoal | none available: `shoal-agent` is external and exposes no documented usage output to this repository | no |
