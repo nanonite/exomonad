@@ -978,19 +978,23 @@ reserved. Time and silence are never evidence. A handoff that already names its
 id is untouched, and a released charge is never selected again, so replay is
 idempotent.
 
-No spawn harness writes usage counters on the finished row except one-shot
-Claude. The host launches a one-shot Claude agent with
-`claude -p --output-format json` and captures that envelope into the
-invocation's own `.exo/agents/<agent>/usage.json`; the Rust finish path reads
-the bounded file once, sums input tokens (including cache creation and cache
-reads) plus output tokens, and writes `usage` on the finished row. Codex,
-OpenCode, Shoal, `Process`, and interactive Claude companions have no
-established per-invocation usage source, so a finished row from those paths
-carries no usage and its continuation conserves the estimate. The only other
-harness-reported usage is the RLM `claude` JSON envelope for TL judgment calls,
-which is charged directly to the role. Chainlink's `token_usage` table is a
-per-agent/per-issue store, not a per-invocation one. No usage number is invented
-from elapsed time or text length.
+Three spawn harnesses write measured usage counters on the finished row, each
+from its own per-invocation source. The host launches a one-shot Claude agent
+with `claude -p --output-format json` and captures that envelope into the
+invocation's own `.exo/agents/<agent>/usage.json`. Codex's `Stop` hook reads
+the session rollout transcript's last `token_count` total, and the OpenCode
+plugin forwards the session's cumulative `session.usage.updated` totals on its
+terminal `Stop` payload; `exomonad hook stop` writes the same usage file for
+both. The Rust finish path reads the bounded file once and writes `usage` on
+the finished row, using the harness-reported total when it carries one and
+otherwise summing Claude's cache-inclusive input plus output. Shoal, `Process`,
+and interactive Claude companions have no established per-invocation usage
+source in this repository, so a finished row from those paths carries no usage
+and its continuation conserves the estimate. The only other harness-reported
+usage is the RLM `claude` JSON envelope for TL judgment calls, which is charged
+directly to the role. Chainlink's `token_usage` table is a per-agent/per-issue
+store, not a per-invocation one. No usage number is invented from elapsed time
+or text length.
 
 The continuation uses the selector's own estimate rule
 (`estimate_cost` with the role's `cost_rank`) and the same role and harness

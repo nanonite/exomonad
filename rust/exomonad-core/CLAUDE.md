@@ -20,11 +20,14 @@ ExoMonad core is the unified library providing the effect system framework, WASM
 The generated `.exo/opencode-plugin/index.ts` targets the OpenCode v2 plugin
 API: its default export is `{ id: "exomonad", setup }`, and `setup(ctx)`
 registers `ctx.tool.hook("execute.before")`, `ctx.tool.hook("execute.after")`,
-and `ctx.event.subscribe(...)` for the terminal `session.execution.*` events.
-Handlers spawn `exomonad hook <event> --runtime opencode`; deny is a thrown
+and `ctx.event.subscribe(...)` for the terminal `session.execution.*` events
+and for cumulative `session.usage.updated` token totals. Handlers spawn
+`exomonad hook <event> --runtime opencode`; deny is a thrown
 error from the before hook, argument mutation is `Object.assign` from the
 hook's `updatedInput`. `callHook` parses stdout even when `execFile` reports a
-non-zero exit, because a deny exits 2.
+non-zero exit, because a deny exits 2. The terminal `Stop` payload carries the
+accumulated `exomonad_usage` totals, which `exomonad hook stop` validates and
+writes to the invocation-owned usage file.
 
 A terminal `session.execution.*` event ends one execution (one prompt turn),
 not the OpenCode process, so it always reports `Stop`. Verified in the
@@ -552,12 +555,28 @@ file under a 1 MiB bound and a 500 ms timeout, sums `input_tokens` with
 `cache_creation_input_tokens` and `cache_read_input_tokens` plus
 `output_tokens`, consumes the file, and records the result. The one-shot pane
 therefore carries no prose on stdout: the envelope is the invocation's usage
-evidence and the workflow result remains the PR/review/CI outcome. A missing,
-unreadable, partial, zero, oversized, or ambiguous source writes no `usage` and
-logs why; it is never zero and never an estimate. Codex, OpenCode, Shoal,
-`Process`, and interactive Claude companions have no established
-per-invocation usage source, so their records and finished rows stay absent.
-Old records and old finished rows without `usage` decode unchanged.
+evidence and the workflow result remains the PR/review/CI outcome.
+
+Codex and OpenCode write the same file through their own hook event, translated
+by `services/agent_control/usage_source.rs`:
+
+- Codex's `Stop` hook names the session's rollout transcript; the last
+  `token_count` event's `total_token_usage` is the harness's cumulative total.
+  Only the transcript tail is read, and no token_count means no usage.
+- The generated OpenCode plugin keeps the latest cumulative
+  `session.usage.updated` totals per session and attaches them to the terminal
+  `Stop` payload as `exomonad_usage`; `exomonad hook stop --runtime opencode`
+  validates and writes them.
+
+Both normalise to `usage: { input_tokens, output_tokens, total_tokens }` whose
+parts sum to the harness-reported total. A missing, unreadable, partial,
+contradictory, zero, oversized, or ambiguous source writes no `usage` and logs
+why; it is never zero and never an estimate. Shoal and `Process` expose no
+per-invocation usage source in this repository (Shoal's binary is external and
+a `Process` companion is a plain tmux command with no agent invocation), so
+their records and finished rows stay absent. Interactive Claude companions
+also stay absent. Old records and old finished rows without `usage` decode
+unchanged.
 
 ### Configured-route transitions at resume
 

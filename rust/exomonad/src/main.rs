@@ -527,6 +527,26 @@ async fn main() -> Result<()> {
                 }
             };
 
+            // Consume this invocation's harness-owned usage before any server
+            // lookup, so a stop still records it while the server is down. The
+            // env var names the invocation-owned file; it is absent for agents
+            // that were not launched by this host.
+            if event == HookEventType::Stop {
+                if let Ok(usage_path) = std::env::var("EXOMONAD_INVOCATION_USAGE_FILE") {
+                    if !usage_path.trim().is_empty() {
+                        if let Err(error) =
+                            exomonad_core::services::agent_control::record_hook_usage(
+                                runtime,
+                                &json_body,
+                                std::path::Path::new(&usage_path),
+                            )
+                        {
+                            warn!(%error, "Did not record per-invocation usage from hook payload");
+                        }
+                    }
+                }
+            }
+
             // Fail closed before looking for a server: an unknown OpenCode tool
             // id must never pass just because the guardrail server is absent.
             if runtime == HookRuntime::OpenCode {

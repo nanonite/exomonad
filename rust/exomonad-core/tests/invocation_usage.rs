@@ -140,6 +140,36 @@ async fn finished_row_carries_the_summed_usage_for_this_invocation() {
 }
 
 #[tokio::test]
+async fn a_harness_reported_total_from_codex_or_opencode_is_recorded() {
+    let root = TempDir::new().expect("temp project");
+    std::fs::create_dir_all(agent_dir(root.path())).expect("agent directory");
+    let invocation_id = start(&root).await;
+    // The shape written by `record_hook_usage` for Codex and OpenCode: the
+    // harness's own total is authoritative and the two parts sum to it.
+    write_usage(
+        &root,
+        &serde_json::json!({
+            "usage": {
+                "input_tokens": 310,
+                "output_tokens": 40,
+                "total_tokens": 350
+            }
+        })
+        .to_string(),
+    );
+    finish(&root, &invocation_id).await;
+
+    let row = finished_row_for(root.path(), &invocation_id);
+    assert_eq!(row["data"]["usage"]["input_tokens"], 310);
+    assert_eq!(row["data"]["usage"]["output_tokens"], 40);
+    assert_eq!(row["data"]["usage"]["total_tokens"], 350);
+    assert_eq!(
+        ledger_finished_row_for(root.path(), &invocation_id)["data"]["usage"]["total_tokens"],
+        350
+    );
+}
+
+#[tokio::test]
 async fn a_second_invocation_in_the_same_agent_directory_does_not_leak_usage() {
     let root = TempDir::new().expect("temp project");
     std::fs::create_dir_all(agent_dir(root.path())).expect("agent directory");

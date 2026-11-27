@@ -60,6 +60,65 @@ fn init_cli_git_repository(path: &Path) {
     run_git(&["commit", "-q", "-m", "fixture"]);
 }
 
+/// A harness-owned usage source is recorded before the fail-open server lookup,
+/// so a stop still reports measured usage when the server is unreachable.
+#[test]
+fn hook_stop_records_codex_and_opencode_usage_before_failing_open(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let root = exomonad_test_support::tempdir_outside_any_repo();
+    let transcript = root.path().join("rollout.jsonl");
+    fs::write(
+        &transcript,
+        concat!(
+            r#"{"type":"session_meta","payload":{"id":"session"}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12,"cached_input_tokens":4,"cache_write_input_tokens":0,"output_tokens":3,"reasoning_output_tokens":1,"total_tokens":15}}}}"#,
+            "\n"
+        ),
+    )?;
+
+    let codex_usage = root.path().join("codex-usage.json");
+    let codex_payload = serde_json::json!({
+        "session_id": "session",
+        "hook_event_name": "Stop",
+        "transcript_path": transcript,
+        "cwd": root.path(),
+    });
+    cargo_bin_cmd!("exomonad")
+        .current_dir(root.path())
+        .args(["hook", "stop", "--runtime", "codex"])
+        .env("EXOMONAD_INVOCATION_USAGE_FILE", &codex_usage)
+        .write_stdin(codex_payload.to_string())
+        .assert()
+        .success();
+    let codex: serde_json::Value = serde_json::from_str(&fs::read_to_string(&codex_usage)?)?;
+    assert_eq!(codex["usage"]["input_tokens"], 12);
+    assert_eq!(codex["usage"]["output_tokens"], 3);
+    assert_eq!(codex["usage"]["total_tokens"], 15);
+
+    let opencode_usage = root.path().join("opencode-usage.json");
+    let opencode_payload = serde_json::json!({
+        "type": "session.execution.succeeded",
+        "data": {"sessionID": "ses_fixture"},
+        "exomonad_usage": {
+            "input_tokens": 30,
+            "output_tokens": 5,
+            "total_tokens": 35
+        }
+    });
+    cargo_bin_cmd!("exomonad")
+        .current_dir(root.path())
+        .args(["hook", "stop", "--runtime", "opencode"])
+        .env("EXOMONAD_INVOCATION_USAGE_FILE", &opencode_usage)
+        .write_stdin(opencode_payload.to_string())
+        .assert()
+        .success();
+    let opencode: serde_json::Value = serde_json::from_str(&fs::read_to_string(&opencode_usage)?)?;
+    assert_eq!(opencode["usage"]["total_tokens"], 35);
+
+    Ok(())
+}
+
 /// When the server is not running, hook should fail open: exit 0, print allow JSON.
 #[test]
 fn test_hook_fails_open_when_server_unreachable() -> Result<(), Box<dyn std::error::Error>> {

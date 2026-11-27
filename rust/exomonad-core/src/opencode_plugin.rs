@@ -31,6 +31,14 @@
 //! hook. `--standalone` keeps that lifecycle private to the companion instead
 //! of the shared background service.
 //!
+//! ## Per-invocation usage
+//!
+//! The plugin also subscribes to `session.usage.updated`, whose `data.tokens`
+//! is OpenCode's cumulative provider-reported usage for that session. It
+//! attaches the summed totals to the terminal `Stop` payload as
+//! `exomonad_usage`; `exomonad hook stop --runtime opencode` validates them
+//! and writes the invocation-owned usage file.
+//!
 //! ## Plugin API version
 //!
 //! The generated module targets the OpenCode v2 plugin API: the default export
@@ -97,6 +105,69 @@ type HookResponse = {
     updatedInput?: Record<string, unknown>;
   };
 };
+
+type MeasuredUsage = {
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+};
+
+type SessionUsage = {
+  output_tokens: number;
+  total_tokens: number;
+};
+
+// OpenCode reports provider token totals on `session.usage.updated`
+// cumulatively per session as `{input, output, reasoning, cache:{read, write},
+// total}`. Keeping only the latest totals per session avoids counting the
+// repeated updates twice. This is the harness's own measurement; nothing here
+// estimates tokens from time or text length.
+const usageBySession = new Map<string, SessionUsage>();
+
+function nonNegative(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.trunc(value)
+    : 0;
+}
+
+function noteSessionUsage(event: any): void {
+  const data = event?.data;
+  const tokens = data?.tokens;
+  if (typeof data?.sessionID !== "string" || tokens == null || typeof tokens !== "object") {
+    return;
+  }
+  usageBySession.set(data.sessionID, {
+    output_tokens: nonNegative(tokens.output) + nonNegative(tokens.reasoning),
+    total_tokens: nonNegative(tokens.total),
+  });
+}
+
+function measuredUsage(): MeasuredUsage | undefined {
+  let output = 0;
+  let total = 0;
+  for (const usage of usageBySession.values()) {
+    output += usage.output_tokens;
+    total += usage.total_tokens;
+  }
+  if (total <= 0) return undefined;
+  // The harness's total is authoritative. The two parts must sum to it
+  // exactly so the Rust side never has to choose between contradictory
+  // numbers.
+  const boundedOutput = Math.min(output, total);
+  return {
+    input_tokens: total - boundedOutput,
+    output_tokens: boundedOutput,
+    total_tokens: total,
+  };
+}
+
+function withMeasuredUsage(event: unknown): unknown {
+  const usage = measuredUsage();
+  if (usage === undefined || event == null || typeof event !== "object") {
+    return event;
+  }
+  return Object.assign({}, event, { exomonad_usage: usage });
+}
 
 function callHook(event: string, payload: unknown): Promise<HookResponse> {
   return new Promise((resolve) => {
@@ -236,14 +307,19 @@ async function setup(ctx: any) {
     try {
       for await (const event of ctx.event.subscribe({
         types: [
+          "session.usage.updated",
           "session.execution.succeeded",
           "session.execution.failed",
           "session.execution.interrupted",
         ],
         signal: stop.signal,
       })) {
-        lastExecutionEvent = event;
-        await callHook("stop", event);
+        if (event.type === "session.usage.updated") {
+          noteSessionUsage(event);
+          continue;
+        }
+        lastExecutionEvent = withMeasuredUsage(event);
+        await callHook("stop", lastExecutionEvent);
       }
     } catch {
       // Subscription cancelled or host event stream failed; nothing to do.
@@ -312,12 +388,23 @@ mod tests {
 
     #[test]
     fn opencode_terminal_execution_event_reports_stop_for_every_role() {
-        assert!(OPENCODE_PLUGIN_TS.contains("lastExecutionEvent = event;"));
-        assert!(OPENCODE_PLUGIN_TS.contains("await callHook(\"stop\", event);"));
+        assert!(OPENCODE_PLUGIN_TS.contains("lastExecutionEvent = withMeasuredUsage(event);"));
+        assert!(OPENCODE_PLUGIN_TS.contains("await callHook(\"stop\", lastExecutionEvent);"));
         assert!(
             !OPENCODE_PLUGIN_TS.contains("callHook(hook, event)"),
             "a completed turn must never be reported as a process exit"
         );
+    }
+
+    #[test]
+    fn opencode_plugin_reports_harness_measured_session_usage() {
+        assert!(OPENCODE_PLUGIN_TS.contains("\"session.usage.updated\""));
+        assert!(OPENCODE_PLUGIN_TS.contains("noteSessionUsage(event)"));
+        assert!(OPENCODE_PLUGIN_TS.contains("exomonad_usage"));
+        assert!(OPENCODE_PLUGIN_TS.contains("tokens.output"));
+        assert!(OPENCODE_PLUGIN_TS.contains("tokens.reasoning"));
+        assert!(OPENCODE_PLUGIN_TS.contains("tokens.total"));
+        assert!(!OPENCODE_PLUGIN_TS.contains("Date.now() -"));
     }
 
     #[test]

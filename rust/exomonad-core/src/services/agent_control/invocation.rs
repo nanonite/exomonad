@@ -21,8 +21,10 @@ pub const INVOCATION_FILENAME: &str = "invocation.json";
 /// Harness-written usage source for the invocation that owns this agent dir.
 ///
 /// A one-shot Claude invocation writes its `claude -p --output-format json`
-/// envelope here. The finish path consumes the file, so a later invocation in
-/// the same directory cannot inherit the earlier invocation's numbers.
+/// envelope here; the Codex `Stop` hook and the OpenCode terminal hook write
+/// the normalised envelope produced by [`super::usage_source`]. The finish path
+/// consumes the file, so a later invocation in the same directory cannot
+/// inherit the earlier invocation's numbers.
 pub const INVOCATION_USAGE_FILENAME: &str = "usage.json";
 
 /// The read is local and bounded; a stalled or oversized source is no usage.
@@ -458,13 +460,20 @@ async fn next_generation(agent_dir: &Path) -> Result<u64> {
         .saturating_add(1))
 }
 
-/// Parse the authoritative `claude -p --output-format json` envelope.
+/// Parse the authoritative per-invocation usage envelope.
 ///
-/// The envelope shape and the cache-inclusive input sum are the ones the
-/// repository's tool-free RLM backend already reads (`_claude_reply` /
-/// `_usage_tokens`). A missing, partial, malformed, or zero report is not a
+/// Two harness-owned shapes are accepted and both carry an `usage` object:
+///
+/// * Claude's `claude -p --output-format json` envelope, whose input sum is
+///   `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`
+///   (the shape the repository's tool-free RLM backend already reads).
+/// * The normalised Codex/OpenCode envelope written by
+///   [`super::usage_source`], whose harness-reported `total_tokens` is
+///   authoritative and must equal `input_tokens + output_tokens`.
+///
+/// A missing, partial, malformed, contradictory, or zero report is not a
 /// measurement and returns an explicit reason instead of a number.
-pub fn parse_claude_usage_envelope(raw: &str) -> Result<InvocationUsage, String> {
+pub fn parse_invocation_usage_envelope(raw: &str) -> Result<InvocationUsage, String> {
     let value: serde_json::Value = serde_json::from_str(raw)
         .map_err(|error| format!("usage envelope is not exactly one JSON object: {error}"))?;
     let envelope = value
@@ -474,6 +483,34 @@ pub fn parse_claude_usage_envelope(raw: &str) -> Result<InvocationUsage, String>
         .get("usage")
         .and_then(serde_json::Value::as_object)
         .ok_or_else(|| "usage envelope has no usage object".to_string())?;
+
+    // A harness that reports its own total is authoritative for it; the two
+    // parts must agree, so a contradictory source can never be recorded as a
+    // smaller or larger number.
+    if let Some(total) = usage.get("total_tokens") {
+        let total_tokens = total
+            .as_u64()
+            .ok_or_else(|| "usage total_tokens must be a non-negative integer".to_string())?;
+        let input_tokens = required_usage_counter(usage, "input_tokens")?;
+        let output_tokens = required_usage_counter(usage, "output_tokens")?;
+        let summed = input_tokens
+            .checked_add(output_tokens)
+            .ok_or_else(|| "token counters overflow".to_string())?;
+        if summed != total_tokens {
+            return Err(format!(
+                "usage total_tokens {total_tokens} does not equal \
+                 input_tokens + output_tokens ({summed})"
+            ));
+        }
+        if total_tokens == 0 {
+            return Err("usage envelope reports zero tokens".to_string());
+        }
+        return Ok(InvocationUsage {
+            input_tokens,
+            output_tokens,
+            total_tokens,
+        });
+    }
 
     let cache_creation_tokens = optional_usage_counter(usage, "cache_creation_input_tokens")?;
     let cache_read_tokens = optional_usage_counter(usage, "cache_read_input_tokens")?;
@@ -520,8 +557,8 @@ fn optional_usage_counter(
 /// Read and consume the invocation-owned usage source.
 ///
 /// The read is local, bounded, and time-limited so finish never waits on a
-/// slow or hostile file. Absent is normal (Codex, OpenCode, Shoal, and
-/// interactive Claude have no source); a file that exists but cannot be used
+/// slow or hostile file. Absent is normal (Shoal, `Process`, and interactive
+/// Claude have no established source); a file that exists but cannot be used
 /// logs why and contributes no usage.
 async fn read_invocation_usage(agent_dir: &Path) -> Option<InvocationUsage> {
     let path = agent_dir.join(INVOCATION_USAGE_FILENAME);
@@ -557,7 +594,7 @@ async fn read_invocation_usage(agent_dir: &Path) -> Option<InvocationUsage> {
             warn!(path = %path.display(), reason = %reason, "Ignoring invocation usage source");
             None
         }
-        Ok(Ok(raw)) => match parse_claude_usage_envelope(&raw) {
+        Ok(Ok(raw)) => match parse_invocation_usage_envelope(&raw) {
             Ok(usage) => Some(usage),
             Err(reason) => {
                 warn!(path = %path.display(), reason = %reason, "Ignoring invocation usage source");
@@ -2907,7 +2944,7 @@ mod tests {
 
     #[test]
     fn claude_usage_envelope_sums_cache_inclusive_input_and_output() {
-        let usage = parse_claude_usage_envelope(
+        let usage = parse_invocation_usage_envelope(
             &serde_json::json!({
                 "type": "result",
                 "is_error": false,
@@ -2947,8 +2984,43 @@ mod tests {
             ),
         ] {
             assert!(
-                parse_claude_usage_envelope(raw).is_err(),
+                parse_invocation_usage_envelope(raw).is_err(),
                 "must not invent usage from {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn harness_reported_total_is_authoritative_and_must_agree_with_its_parts() {
+        let usage = parse_invocation_usage_envelope(
+            &serde_json::json!({
+                "usage": {
+                    "input_tokens": 30,
+                    "output_tokens": 5,
+                    "total_tokens": 35
+                }
+            })
+            .to_string(),
+        )
+        .expect("normalised harness envelope");
+        assert_eq!(
+            usage,
+            InvocationUsage {
+                input_tokens: 30,
+                output_tokens: 5,
+                total_tokens: 35,
+            }
+        );
+
+        for raw in [
+            r#"{"usage":{"input_tokens":30,"output_tokens":5,"total_tokens":99}}"#,
+            r#"{"usage":{"output_tokens":5,"total_tokens":35}}"#,
+            r#"{"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}"#,
+            r#"{"usage":{"input_tokens":30,"output_tokens":5,"total_tokens":-1}}"#,
+        ] {
+            assert!(
+                parse_invocation_usage_envelope(raw).is_err(),
+                "a contradictory harness report is not a measurement: {raw:?}"
             );
         }
     }

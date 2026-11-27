@@ -11,6 +11,7 @@ mod controller_lifecycle;
 mod internal;
 pub mod invocation;
 mod spawn;
+pub mod usage_source;
 
 use super::harness_policy::{policy_role, HarnessPolicyAllowlist};
 
@@ -44,6 +45,10 @@ pub use invocation::{
     InvocationRecord, InvocationStatus, InvocationTrigger, InvocationUsage, LaunchCommandSource,
     RecoveryAuthorization, RecoveryInvocationLineage, RoleRouteProvenance, RouteConfigSources,
     INVOCATION_FILENAME, INVOCATION_USAGE_FILENAME,
+};
+pub use usage_source::{
+    record_hook_usage, usage_from_codex_rollout, usage_from_codex_stop_payload,
+    usage_from_opencode_stop_payload, write_usage_envelope,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1510,10 +1510,11 @@ impl<
             format!(" {}", one_shot_flag)
         };
 
-        // Claude's `-p --output-format json` envelope is the one harness-owned
-        // per-invocation usage source this repository can establish: the RLM
-        // backend already parses exactly this shape. Only a prompted one-shot
-        // Claude invocation that has an invocation-owned usage file requests it.
+        // Claude's `-p --output-format json` envelope is captured directly by
+        // redirecting its stdout. Codex and OpenCode report their own counters
+        // through hooks instead (see `usage_source`), so only Claude needs the
+        // output flag. Only a prompted one-shot Claude invocation that has an
+        // invocation-owned usage file requests it.
         let usage_file = env_vars.get("EXOMONAD_INVOCATION_USAGE_FILE");
         let writes_claude_usage = agent_type == AgentType::Claude
             && mode == super::InvocationMode::OneShot
@@ -1630,8 +1631,8 @@ impl<
 
         // Retire any previous invocation's source before the harness starts, so
         // an absent or failed source can never inherit stale numbers. This runs
-        // for every harness that carries the env var; only one-shot Claude
-        // writes the file back.
+        // for every harness that carries the env var; one-shot Claude, the
+        // Codex Stop hook, and the OpenCode terminal hook write the file back.
         let full_command = if let Some(usage_file) = usage_file {
             let escaped_path = Self::escape_for_shell_command(usage_file);
             format!("rm -f {}; {}", escaped_path, full_command)
