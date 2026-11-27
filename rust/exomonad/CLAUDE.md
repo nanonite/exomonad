@@ -229,7 +229,14 @@ before the probe existed: an OpenCode worker route and the reviewer (through the
 harness-aware validator for its configured harness). TL routes are resolved and
 logged but not model-validated, and a non-OpenCode worker route is not
 model-validated; `validate_opencode_model_owner` remains a separate field-owner
-check. For OpenCode, `init` runs exactly one subprocess — `opencode --version`
+check. TL is excluded by decision
+(`docs/decisions/tl-model-validation.md`): `root_agent_type` is legacy, the
+Python controller does not launch the config TL route, and the controller
+resolves and validates its own `roles.tl` route at startup. Validating the
+config route here would reject an unselected route and add an OpenCode version
+probe for work the controller does not launch; shared catalog validation for
+the controller's selected route belongs to #1302/#1310. For OpenCode, `init`
+runs exactly one subprocess — `opencode --version`
 under `OPENCODE_PROBE_TIMEOUT` (10s) — and then validates the model and effort
 against the committed static table for that version
 (`rust/exomonad/data/opencode/<version>.json`, embedded through

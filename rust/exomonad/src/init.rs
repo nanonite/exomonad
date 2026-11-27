@@ -4994,6 +4994,11 @@ struct ModelValidationTarget {
 /// and a non-OpenCode worker route was not validated. The OpenCode capability
 /// probe replaces only the OpenCode validator; it must not widen which
 /// role/harness pairs reach one.
+///
+/// TL stays absent by decision: `root_agent_type` is legacy, the controller
+/// resolves its own `roles.tl` route at startup, and validating the config TL
+/// route would validate a route the controller never launches. See
+/// `docs/decisions/tl-model-validation.md`.
 fn init_model_validation_targets(
     config: &Config,
     worker_effort: &str,
@@ -8356,8 +8361,9 @@ pub async fn run(
     // A disagreement between the config.toml route and the role's policy
     // allow list is a hard error before any controller side effect.
     validate_configured_harness_policy(&cwd, &config)?;
-    // Every role goes through the one harness-aware validator. TL, worker, and
-    // reviewer models cannot diverge in which catalog rule they obey.
+    // Catalog-validate only the roles init launches. TL is deliberately absent:
+    // `root_agent_type` is legacy and the controller resolves its own roles.tl
+    // route at startup (docs/decisions/tl-model-validation.md).
     for target in init_model_validation_targets(&config, &worker_effort, &reviewer_effort)? {
         validate_harness_model(
             target.agent_type,
@@ -17312,6 +17318,48 @@ mod tests {
         assert_eq!(opencode_targets[0].effort, "max");
     }
 
+    #[test]
+    fn init_does_not_catalog_validate_the_legacy_tl_route() {
+        let mut config = Config::default();
+        config.root_agent_type = AgentType::OpenCode;
+        config.model = Some("opencode-go/not-in-any-committed-table".to_string());
+        config.model_source = RouteValueSource::ProjectConfig;
+        config.opencode.tl_model = Some("opencode-go/also-not-in-the-table".to_string());
+        config.opencode_tl_model_source = RouteValueSource::ProjectConfig;
+        config.spawn_agent_type = AgentType::OpenCode;
+        config.opencode.worker_model = Some("opencode-go/deepseek-v4.1-flash".to_string());
+        config.opencode_worker_model_source = RouteValueSource::ProjectConfig;
+        config.reviewer.agent_type = AgentType::OpenCode;
+        config.reviewer.model = Some("opencode-go/glm-5.3-flash".to_string());
+        config.reviewer_model_source = RouteValueSource::ProjectConfig;
+
+        let tl_route = config
+            .resolve_role_route(
+                "tl",
+                None,
+                &crate::config::RoleRouteOverrides::default(),
+                None,
+            )
+            .expect("the legacy TL route still resolves for logging and identity");
+        assert_eq!(tl_route.agent_type, AgentType::OpenCode);
+        assert_eq!(
+            tl_route.model.as_deref(),
+            Some("opencode-go/not-in-any-committed-table")
+        );
+
+        let targets = init_model_validation_targets(&config, "medium", "high").expect("targets");
+        assert!(
+            targets.iter().all(|target| target.role != "tl"),
+            "the legacy TL route must never reach the committed-table validator: {targets:?}"
+        );
+        assert!(targets
+            .iter()
+            .any(|target| target.role == "worker" && target.agent_type == AgentType::OpenCode));
+        assert!(targets
+            .iter()
+            .any(|target| target.role == "reviewer" && target.agent_type == AgentType::OpenCode));
+    }
+
     fn policy_document(worker_allow: &[&str], reviewer_allow: &[&str]) -> String {
         let list = |entries: &[&str]| {
             entries
@@ -17365,6 +17413,22 @@ mod tests {
 
         validate_configured_harness_policy(dir.path(), &config)
             .expect("the beast-shaped config route and allow lists agree");
+    }
+
+    #[test]
+    fn init_harness_policy_does_not_check_the_tl_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_init_config(
+            dir.path(),
+            "root_agent_type = \"opencode\"\nmodel = \"opencode-go/glm-5.3-flash\"\ntl_effort_level = \"high\"\nspawn_agent_type = \"opencode\"\nworker_model = \"opencode-go/deepseek-v4.1-flash\"\n\n[reviewer]\nagent_type = \"opencode\"\nmodel = \"opencode-go/glm-5.3-flash\"\n",
+        );
+        // `policy_document` allows a Codex route for roles.tl. The legacy
+        // config TL route is OpenCode, so a TL check here would fail init even
+        // though the controller resolves its own roles.tl route at startup.
+        write_policy(dir.path(), BEAST_WORKER_ALLOW, BEAST_REVIEWER_ALLOW);
+
+        validate_configured_harness_policy(dir.path(), &config)
+            .expect("init checks worker and reviewer routes, not the legacy TL route");
     }
 
     #[test]

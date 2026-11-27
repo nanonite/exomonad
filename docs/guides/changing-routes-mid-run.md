@@ -66,7 +66,10 @@ warning-and-continue, or automatic edit. A missing policy is left to the
 controller's existing startup error; a malformed policy is parsed once by the
 shared Rust definition. `root_agent_type` is legacy compatibility only: the
 Python controller does not read it, and `roles.tl.allow` is validated by
-`tl_loop` startup, so init does not check a TL route.
+`tl_loop` startup, so init does not check a TL route. See
+`docs/decisions/tl-model-validation.md` for why init also does not
+catalog-validate the legacy config TL route against the committed OpenCode
+table.
 
 ## The accepted configuration identity
 
