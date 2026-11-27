@@ -52,12 +52,22 @@ impl TmuxTestServer {
     /// Create the guard, point `EXOMONAD_TMUX_SOCKET` at its absolute socket
     /// path, and take the turn that serializes env-mutating tmux tests.
     pub fn new() -> Self {
+        Self::new_in(&std::env::temp_dir())
+    }
+
+    /// Create the guard with its private socket directory inside `parent`.
+    ///
+    /// This keeps path-length tests from mutating the process-global `TMPDIR`:
+    /// other tests running concurrently create their own temp directories under
+    /// that global value, and deleting the path-length fixture while they are
+    /// still alive removes their directories out from under them.
+    pub fn new_in(parent: &Path) -> Self {
         let turn = ENV_TURN
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let directory = tempfile::Builder::new()
             .prefix(DIRECTORY_PREFIX)
-            .tempdir()
+            .tempdir_in(parent)
             .expect("create isolated tmux socket directory");
         let socket_path = directory.path().join(SOCKET_FILE_NAME);
         assert_socket_path_fits(&socket_path);

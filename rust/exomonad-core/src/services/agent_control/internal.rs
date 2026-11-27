@@ -3581,7 +3581,11 @@ mod tests {
 
     impl OrderedTestTmux {
         fn new() -> Self {
-            let server = TmuxTestServer::new();
+            Self::new_in(&std::env::temp_dir())
+        }
+
+        fn new_in(parent: &Path) -> Self {
+            let server = TmuxTestServer::new_in(parent);
             let socket = server.socket().to_owned();
             let session = format!("exo-ordered-recovery-{}", uuid::Uuid::new_v4());
             let status = Self::command(&socket)
@@ -3799,42 +3803,21 @@ mod tests {
         }
     }
 
-    struct TempDirOverride {
-        previous: Option<std::ffi::OsString>,
-    }
-
-    impl TempDirOverride {
-        fn set(path: &Path) -> Self {
-            let previous = std::env::var_os("TMPDIR");
-            std::env::set_var("TMPDIR", path);
-            Self { previous }
-        }
-    }
-
-    impl Drop for TempDirOverride {
-        fn drop(&mut self) {
-            match self.previous.take() {
-                Some(value) => std::env::set_var("TMPDIR", value),
-                None => std::env::remove_var("TMPDIR"),
-            }
-        }
-    }
-
     #[test]
-    #[serial_test::serial]
     fn ordered_tmux_fixture_starts_under_a_long_temp_directory() {
         // A tmux `-S` target is a Unix domain socket path, limited to 108
-        // bytes including the terminating NUL. Hold TMPDIR at a length where a
-        // uuid-suffixed socket name cannot fit and the short fixture name can.
+        // bytes including the terminating NUL. Build the long directory
+        // explicitly instead of mutating process-global TMPDIR: concurrent
+        // tests create their own temp directories under TMPDIR, and deleting
+        // this fixture's parent would remove them while they are still alive.
         let base = tempfile::tempdir().unwrap();
         let base_length = base.path().as_os_str().len();
         let nested = base
             .path()
             .join("x".repeat(60usize.saturating_sub(base_length + 1).max(1)));
         std::fs::create_dir(&nested).unwrap();
-        let _tmpdir = TempDirOverride::set(&nested);
 
-        let tmux = OrderedTestTmux::new();
+        let tmux = OrderedTestTmux::new_in(&nested);
         assert!(tmux.window_id_for_session().as_str().starts_with('@'));
     }
 

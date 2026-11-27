@@ -198,10 +198,13 @@ def validate_publication_from_watcher(
 ) -> PublicationValidation:
     """Validate watcher provenance and retain a stable reason for refusals.
 
-    A publication binds only when the watcher ownership is verified, the exact
-    PR/head/branch/base agree, and the record's durable invocation provenance
-    matches the current dispatch or an explicitly recorded recovery succession.
-    Missing provenance is refused and never inferred from the current dispatch.
+    A publication binds only when the watcher ownership is verified, the
+    PR/branch/base agree, and the record's durable invocation provenance matches
+    the current dispatch or an explicitly recorded recovery succession. The
+    observed head may be the registered head or an owned descendant: the Rust
+    watcher proves ancestry and registers the advanced head before it reports
+    ownership verified. Missing provenance is refused and never inferred from
+    the current dispatch.
     """
     observation = _watcher_observation(snapshot)
     rejection = _publication_presence_rejection(current, observation, head_sha, owner_id)
@@ -327,7 +330,16 @@ def _coordinate_mismatch_rejection(
         return _publication_rejection(
             "pr_number_mismatch", current, observation, head_sha, owner_id
         )
-    if existing is not None and (existing.pr_number != pr_number or existing.head_sha != head_sha):
+    # The head may advance on the owning agent's branch after an earlier
+    # publication. Ownership verification (checked before coordinates) proves
+    # the observed head is the exact registered head or an owned descendant, so
+    # the durable binding advances with it. Identity, PR, and branch must still
+    # match; review and merge remain exact-head bound.
+    if existing is not None and (
+        existing.pr_number != pr_number
+        or existing.head_branch != head_branch
+        or existing.base_branch != base_branch
+    ):
         return _publication_rejection(
             "durable_publication_mismatch", current, observation, head_sha, owner_id
         )
@@ -1450,7 +1462,20 @@ def _append_watcher_evidence(
     head_sha = watcher.head_sha
     if isinstance(head_sha, str) and head_sha:
         evidence.append("published_head")
-        if slice_state.reviewed_head and slice_state.reviewed_head != head_sha:
+        # A present publication record is the host's proof that this head is
+        # either the registered head or an owned descendant (the Rust watcher
+        # verifies ancestry before it marks ownership verified and registers a
+        # repair head). A head outside that record has no such proof and stays
+        # a conflict. The merge path still requires reviewed_head == head_sha,
+        # so a new head always needs a fresh review.
+        publication = watcher.publication
+        if (
+            slice_state.reviewed_head
+            and slice_state.reviewed_head != head_sha
+            and not (
+                publication is not None and publication.slice_id == slice_state.id
+            )
+        ):
             conflicts.append("authoritative head disagrees with review evidence")
     else:
         missing.append("published_head")

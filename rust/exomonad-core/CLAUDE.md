@@ -854,6 +854,16 @@ The existing issue → agent identity → worktree → branch/PR ownership remai
 unchanged. Invocation ID/runtime/trigger fields are optional context attached
 to the publication, never a second owner model.
 
+A CI repair push by the owning agent advances the PR head without a new
+`file_pr` call. When no exact record exists, the watcher may prove the advanced
+head from a ledger-owned record for the same PR and branches only when the full
+resolver-backed owner identity, slice, and invocation provenance still verify
+and the advanced head descends from the recorded head. It then appends a new
+ledger-owned record for the advanced head with the predecessor's provenance;
+the predecessor is never rewritten. Diverged or mismatched heads stay
+unresolved. This registers a head, not a review: review and merge remain exact
+head-bound, so the advanced head requires a fresh verdict.
+
 ### Verified cleanup provenance recovery
 
 Cleanup may recover a missing agent identity only for a plain, unregistered

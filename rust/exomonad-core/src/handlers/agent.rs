@@ -1273,31 +1273,6 @@ fn published_head_evidence(publication: Option<&PublishedHead>) -> Option<Publis
     })
 }
 
-pub(crate) async fn publication_ownership_status<C>(
-    ctx: &C,
-    pr_number: u64,
-    head_branch: &str,
-    base_branch: &str,
-    head_sha: &str,
-) -> (bool, String)
-where
-    C: HasAgentResolver + HasProjectDir,
-{
-    match verify_current_publication_ownership(
-        ctx.project_dir(),
-        ctx.agent_resolver(),
-        pr_number,
-        head_branch,
-        base_branch,
-        head_sha,
-    )
-    .await
-    {
-        Ok(()) => (true, String::new()),
-        Err(error) => (false, error.to_string()),
-    }
-}
-
 fn review_state_from_forgejo_reviews(
     reviews: &[ForgejoPullRequestReview],
     head_sha: &str,
@@ -2492,32 +2467,20 @@ impl<
                 .await
                 .unwrap_or(CIStatus::Unknown)
         };
-        let (publication_ownership_verified, publication_ownership_error) =
-            publication_ownership_status(
-                self.ctx.as_ref(),
-                pr_number,
-                pr.head_ref.as_str(),
-                pr.base_ref.as_str(),
-                &head_sha,
-            )
-            .await;
-        let publication = if publication_ownership_verified {
-            read_published_heads(self.ctx.project_dir())
-                .await
-                .ok()
-                .and_then(|heads| {
-                    heads.into_iter().find(|head| {
-                        head.matches_current(
-                            pr_number,
-                            pr.head_ref.as_str(),
-                            pr.base_ref.as_str(),
-                            &head_sha,
-                        )
-                    })
-                })
-        } else {
-            None
-        };
+        let verified_publication = crate::services::pr_registry::verified_current_publication(
+            self.ctx.project_dir(),
+            self.ctx.agent_resolver(),
+            pr_number,
+            pr.head_ref.as_str(),
+            pr.base_ref.as_str(),
+            &head_sha,
+        )
+        .await;
+        let (publication_ownership_verified, publication_ownership_error, publication) =
+            match verified_publication {
+                Ok(verified) => (true, String::new(), Some(verified.publication)),
+                Err(error) => (false, error.to_string(), None),
+            };
         let (
             review_id,
             review_verdict,
@@ -4108,6 +4071,12 @@ impl<
                     "blocked owner has no invocation record; refusing resume",
                 )
             })?;
+        // Preflight is a read-only precondition, so it runs before the host
+        // mints the logical resume intent or writes the resume journal. A
+        // dirty-worktree refusal therefore records the typed spawn failure
+        // without claiming an intent that never owned a dispatch boundary.
+        self.ensure_tl_spawn_preflight_for_child(ctx, owner.agent_name.as_str(), &req.intent_id)
+            .await?;
         // Bind the controller's route identity to the host-derived logical
         // resume intent before any authorization resolution. The expected
         // predecessor/branch/worktree are verified against the durable owner
@@ -4377,9 +4346,8 @@ impl<
             role_route: role_route.clone(),
         };
         // The outer exit match records one classified terminal row for every
-        // failure after the journal, so the preflight must not append its own
-        // generic row here.
-        self.ensure_tl_spawn_preflight(ctx).await?;
+        // failure after the journal; preflight already ran before the journal
+        // was written, so it must not append a second generic row here.
         let result = self
             .service
             .spawn_leaf_subtree_with_intent_from_worktree(
@@ -8295,17 +8263,18 @@ mod tests {
         }
         let (_temp_dir, services) =
             ownership_services(&publication, "invocation-5", Some("slice-a")).await;
-        assert_eq!(
-            publication_ownership_status(
-                &services,
-                publication.pr_number,
-                &publication.head_branch,
-                &publication.base_branch,
-                &publication.head_sha,
-            )
-            .await,
-            (true, String::new())
-        );
+        let verified = crate::services::pr_registry::verified_current_publication(
+            services.project_dir(),
+            services.agent_resolver(),
+            publication.pr_number,
+            &publication.head_branch,
+            &publication.base_branch,
+            &publication.head_sha,
+        )
+        .await
+        .expect("fan-out succession reaches the current invocation");
+        assert_eq!(verified.owner, "leaf-codex");
+        assert_eq!(verified.publication.head_sha, publication.head_sha);
     }
 
     #[tokio::test]
@@ -8321,16 +8290,17 @@ mod tests {
         );
         let (_temp_dir, services) =
             ownership_services(&publication, "invocation-unrelated", Some("slice-a")).await;
-        let (verified, error) = publication_ownership_status(
-            &services,
+        let error = crate::services::pr_registry::verified_current_publication(
+            services.project_dir(),
+            services.agent_resolver(),
             publication.pr_number,
             &publication.head_branch,
             &publication.base_branch,
             &publication.head_sha,
         )
-        .await;
-        assert!(!verified);
-        assert!(error.contains("no recorded succession"));
+        .await
+        .expect_err("an unrelated succession component must not verify");
+        assert!(error.to_string().contains("no recorded succession"));
     }
 
     #[test]

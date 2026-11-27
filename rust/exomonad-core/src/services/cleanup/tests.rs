@@ -484,6 +484,7 @@ fn routing_target_absence_is_dead_but_probe_errors_are_unknown() {
 
 #[tokio::test]
 async fn terminal_invocation_with_stale_routing_requires_configured_tmux_session() {
+    let _tmux = exomonad_test_support::TmuxTestServer::new();
     let temp = tempfile::tempdir().unwrap();
     let agent_dir = temp.path().join(".exo/agents/stale-codex");
     tokio::fs::create_dir_all(&agent_dir).await.unwrap();
@@ -539,6 +540,7 @@ async fn terminal_invocation_with_stale_routing_requires_configured_tmux_session
 
 #[tokio::test]
 async fn recovered_liveness_requires_current_server_tmux_evidence() {
+    let _tmux = exomonad_test_support::TmuxTestServer::new();
     let temp = tempfile::tempdir().unwrap();
     let identity = identity(Topology::WorktreePerAgent);
     let resolver = Arc::new(AgentResolver::load(temp.path().to_path_buf()).await);
@@ -1397,6 +1399,7 @@ async fn real_cleanup_fixture() -> RealCleanupFixture {
 
 #[tokio::test]
 async fn recovered_merged_pr_residual_uses_verified_provenance_end_to_end() {
+    let _tmux = exomonad_test_support::TmuxTestServer::new();
     let mut fixture = real_cleanup_fixture().await;
     let project = fixture.services.project_dir.clone();
     let branch = fixture.record.birth_branch.to_string();

@@ -129,6 +129,7 @@ from tl_loop.loop.pr_number import require_pr_number
 from tl_loop.loop.reconcile import (
     REPEATED_ACTION_GATE_PREFIX,
     ExternalIntent,
+    InternalTransition,
     Quiescent,
     ReconciliationResult,
     action_key,
@@ -196,6 +197,7 @@ from tl_loop.state.schema import (
 )
 from tl_loop.state.serialization import DurableWriteError
 from tl_loop.state.slice_transition import (
+    HeadChanged,
     PostMergeEventObserved,
     SliceStatusChanged,
     slice_transition,
@@ -8687,6 +8689,111 @@ def test_reconciliation_backfills_handoff_from_host_publication_provenance(
     merge_ready = reconcile_merge_observation(updated, watcher)
     assert merge_ready.reconciliation is not None
     assert merge_ready.reconciliation["next_action"] == "queue_merge"
+
+
+def test_reconciliation_advances_owned_repair_head_and_requires_fresh_review(
+    tmp_path: Path,
+) -> None:
+    store = _review_store(tmp_path)
+    current = replace(
+        store.load().slices["leaf-a"],
+        status=SliceStatus.IN_REVIEW,
+        pr_number=42,
+        dispatch_agent_id="leaf-a",
+        dispatch_invocation_id="inv-host",
+        publication=PublicationBinding(42, "head-a", "main.leaf-a", "main", 1, "inv-host"),
+        handoff=HandoffEvidence(42, "head-a", 1, "inv-host", "leaf-a", "2026-08-24T00:00:00Z"),
+        reviewed_head="head-a",
+        verdict=Verdict.GO,
+        reviewer_attempt={"head-a": 1},
+        ci_state={"head-a": "success"},
+    )
+    result = ReconciliationResult(
+        slice_id="leaf-a",
+        confirmed_stage="review",
+        authoritative_evidence=("published_pr",),
+        missing_evidence=(),
+        conflicts=(),
+        next_action="await_merge_event",
+    )
+    watcher = {
+        "found": True,
+        "pr_number": 42,
+        "head_sha": "head-b",
+        "head_branch": "main.leaf-a",
+        "base_branch": "main",
+        "review_state": "pending_review",
+        "ci_status": "success",
+        "publication_ownership_verified": True,
+        "publication_ownership_error": "",
+        "publication": {
+            "invocation_id": "inv-host",
+            "slice_id": "leaf-a",
+            "author_agent": "leaf-a",
+            "succession_invocation_ids": [],
+        },
+    }
+
+    updated = _apply_reconciliation_observations(current, result, watcher, None)
+
+    assert updated.publication is not None
+    assert updated.publication.head_sha == "head-b"
+    assert updated.handoff is not None
+    assert updated.handoff.head_sha == "head-b"
+    assert updated.handoff.invocation_id == "inv-host"
+    # The approved verdict is still bound to head-a. The advanced head is not
+    # merge-ready with it.
+    assert updated.reviewed_head == "head-a"
+    assert updated.verdict is Verdict.GO
+    merge_observation = reconcile_merge_observation(updated, watcher)
+    assert merge_observation.reconciliation is None or (
+        merge_observation.reconciliation.get("next_action") != "queue_merge"
+    )
+
+    decision = derive_next_action(updated)
+    assert decision == InternalTransition("in_review", "head_reset")
+    reset = slice_transition(updated, HeadChanged(None))
+    review = derive_next_action(reset)
+    assert isinstance(review, ExternalIntent)
+    assert review.operation == "spawn_reviewer"
+    assert review.arguments["head_sha"] == "head-b"
+
+
+def test_repair_head_advance_refuses_mismatched_publication_owner(
+    tmp_path: Path,
+) -> None:
+    store = _review_store(tmp_path)
+    current = replace(
+        store.load().slices["leaf-a"],
+        status=SliceStatus.IN_REVIEW,
+        pr_number=42,
+        dispatch_agent_id="leaf-a",
+        dispatch_invocation_id="inv-host",
+        publication=PublicationBinding(42, "head-a", "main.leaf-a", "main", 1, "inv-host"),
+    )
+    watcher = {
+        "found": True,
+        "pr_number": 42,
+        "head_sha": "head-b",
+        "head_branch": "main.leaf-a",
+        "base_branch": "main",
+        "review_state": "pending_review",
+        "ci_status": "success",
+        "publication_ownership_verified": True,
+        "publication_ownership_error": "",
+        "publication": {
+            "invocation_id": "inv-host",
+            "slice_id": "leaf-a",
+            "author_agent": "leaf-other",
+            "succession_invocation_ids": [],
+        },
+    }
+
+    validation = validate_publication_from_watcher(current, watcher, "head-b", "leaf-a")
+
+    assert validation.binding is None
+    assert validation.rejection is not None
+    assert validation.rejection.reason_code == "owner_id_mismatch"
 
 
 def test_reconciliation_without_active_invocation_refuses_host_publication(
@@ -24175,14 +24282,14 @@ def _seed_approved_prelaunch_configuration_refusal(
     tmp_path: Path,
 ) -> tuple[
     WorkPlan,
-    object,
+    TLLoopConfig,
     RunStore,
     Path,
     str,
     str,
-    object,
+    driver_module.LeafTask,
     EffectJournal,
-    object,
+    RunState,
     dict[str, object],
 ]:
     """Seed the accepted v1 refusal and the approved current recovery gate."""
@@ -24195,27 +24302,31 @@ def _seed_approved_prelaunch_configuration_refusal(
     state = store.load()
     terminal, reason = driver_module._terminal_owner_recovery_proof(plan, state, config, store)
     assert terminal is not None and reason is None, reason
+    resume = terminal.resume
+    assert resume.desired_harness is not None
+    assert resume.desired_agent_type is not None
+    assert resume.desired_effort is not None
     historical_config = replace(
         config, role_route_configuration_fingerprint=HISTORICAL_CONFIG_FINGERPRINT_V1
     )
     historical_route = driver_module._dispatch_route_fields(
         historical_config,
         state,
-        harness=terminal.resume.desired_harness,
-        agent_type=terminal.resume.desired_agent_type,
-        model=terminal.resume.desired_model,
+        harness=resume.desired_harness,
+        agent_type=resume.desired_agent_type,
+        model=resume.desired_model,
         choice=None,
     )
     manifest_digest = _required_manifest_digest(state)
     historical_digest = driver_module._terminal_route_authorization_digest(
         historical_config,
-        terminal.resume.desired_harness,
-        terminal.resume.desired_agent_type,
-        terminal.resume.desired_model,
-        terminal.resume.desired_effort,
+        resume.desired_harness,
+        resume.desired_agent_type,
+        resume.desired_model,
+        resume.desired_effort,
         _required_object_string(terminal.route_authorization, "prior_runtime"),
-        terminal.route_authorization["prior_model"],
-        terminal.route_authorization["prior_effort"],
+        _required_object_string(terminal.route_authorization, "prior_model"),
+        _required_object_string(terminal.route_authorization, "prior_effort"),
         None,
         manifest_digest,
     )
@@ -24476,7 +24587,9 @@ def test_interruption_after_request_journaling_replays_exactly_once(
         and arguments.get("event_type") == "tl.spawn_requested"
     ]
     assert spawn_requested, restarted_transport.calls
-    assert spawn_requested[-1]["started_at"] == entries[1]["arguments"]["dispatch_started_at"]
+    last_spawn_request = _required_mapping(spawn_requested[-1], "spawn_requested payload")
+    confirmed_arguments = _required_mapping(entries[1]["arguments"], "resume arguments")
+    assert last_spawn_request["started_at"] == confirmed_arguments["dispatch_started_at"]
     entries = journal.entries_for("resume_blocked_leaf", leaf.name)
     assert [entry["status"] for entry in entries] == ["rejected", "confirmed"]
     assert resumed.slices[leaf.name].dispatch_invocation_id == successor_id

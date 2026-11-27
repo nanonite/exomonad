@@ -8,9 +8,9 @@ use crate::services::forgejo::{
     normalize_review_verdict, ForgejoCommitStatus, ForgejoReviewVerdictKind,
 };
 use crate::services::pr_registry::{
-    publication_owner_matches, read_published_heads, verify_publication_ownership,
-    ForgejoReviewState, PrEntry, PrRegistry, PrState, PublicationProvenance, PublishedHead,
-    ReviewerAttempt, ReviewerAttemptPhase,
+    publication_owner_matches, verify_publication_ownership, ForgejoReviewState, PrEntry,
+    PrRegistry, PrState, PublicationProvenance, PublishedHead, ReviewerAttempt,
+    ReviewerAttemptPhase,
 };
 use crate::services::repo;
 use crate::services::review_policy::ReviewPolicy;
@@ -1205,13 +1205,6 @@ where
         };
         let repo_info = repo::get_repo_info(self.ctx.project_dir()).await?;
         let watcher_state = self.read_watcher_state().await.unwrap_or_default();
-        let published_heads = match read_published_heads(self.ctx.project_dir()).await {
-            Ok(heads) => heads,
-            Err(error) => {
-                warn!(%error, "Ignoring malformed PR publication registry conservatively");
-                Vec::new()
-            }
-        };
         let pull_requests = forgejo
             .list_open_pull_requests(&repo_info.owner, &repo_info.repo)
             .await?;
@@ -1230,16 +1223,31 @@ where
                 .or_else(|| author_agent_from_branch(birth_branch))
                 .unwrap_or_else(|| pr.head_ref.to_string());
             let author_role = metadata.author_role.unwrap_or_else(|| "dev".to_string());
-            let head_sha = pr.head_sha.clone().filter(|sha| {
-                published_heads.iter().any(|publication| {
-                    publication.matches_current(
+            let head_sha = match pr.head_sha.clone().filter(|sha| !sha.trim().is_empty()) {
+                Some(sha) => {
+                    match crate::services::pr_registry::verified_current_publication(
+                        self.ctx.project_dir(),
+                        self.ctx.agent_resolver(),
                         number,
                         pr.head_ref.as_str(),
                         pr.base_ref.as_str(),
-                        sha,
+                        &sha,
                     )
-                })
-            });
+                    .await
+                    {
+                        Ok(_) => Some(sha),
+                        Err(error) => {
+                            tracing::debug!(
+                                pr_number = number,
+                                %error,
+                                "Ignoring PR head without verified publication ownership"
+                            );
+                            None
+                        }
+                    }
+                }
+                None => None,
+            };
             registry.prs.insert(
                 number,
                 PrEntry {
@@ -1442,13 +1450,6 @@ where
     ) -> Result<HashMap<u64, Observation>> {
         let mut observations = HashMap::new();
         let project_dir = self.ctx.project_dir().to_path_buf();
-        let published_heads = match read_published_heads(&project_dir).await {
-            Ok(heads) => heads,
-            Err(error) => {
-                warn!(%error, "Ignoring malformed PR publication registry conservatively");
-                Vec::new()
-            }
-        };
 
         for (number, pr) in &registry.prs {
             if pr.state != PrState::Open {
@@ -1462,31 +1463,24 @@ where
             else {
                 continue;
             };
-            let Some(publication) = published_heads
-                .iter()
-                .filter(|publication| {
-                    publication.matches_current(
-                        *number,
-                        pr.head_branch.as_str(),
-                        pr.base_branch.as_str(),
-                        &head_sha,
-                    )
-                })
-                .max_by_key(|publication| {
-                    publication.provenance == PublicationProvenance::LedgerOwned
-                })
-            else {
-                continue;
-            };
-            let owner_id = match self.validate_publication_provenance(publication).await {
-                Ok(owner) => owner,
-                Err(reason) => {
+            let verified = match crate::services::pr_registry::verified_current_publication(
+                &project_dir,
+                self.ctx.agent_resolver(),
+                *number,
+                pr.head_branch.as_str(),
+                pr.base_branch.as_str(),
+                &head_sha,
+            )
+            .await
+            {
+                Ok(verified) => verified,
+                Err(error) => {
+                    let reason = error.to_string();
                     self.log_watcher_event(
                         "watcher.ownership_unresolved",
                         &serde_json::json!({
                             "pr_number": number,
                             "branch": pr.head_branch,
-                            "publication_owner": publication.author_agent,
                             "registry_owner": pr.author_agent,
                             "reason": reason,
                         }),
@@ -1495,6 +1489,8 @@ where
                     continue;
                 }
             };
+            let owner_id = verified.owner;
+            let publication = verified.publication;
 
             let (review_state, comments, reviews, changes_requested_rounds, forgejo_review_present) =
                 self.forgejo_review_parts(*number, &head_sha, Some(owner_id.as_str()))
@@ -1512,7 +1508,7 @@ where
             observations.insert(
                 *number,
                 Observation {
-                    publication: Some(publication.clone()),
+                    publication: Some(publication),
                     head_sha,
                     review_state,
                     comments,

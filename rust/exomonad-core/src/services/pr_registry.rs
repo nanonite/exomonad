@@ -428,11 +428,27 @@ pub async fn read_published_heads(project_dir: &Path) -> Result<Vec<PublishedHea
     read_published_heads_locked(project_dir).await
 }
 
+/// A publication record whose ownership is proven for an observed PR head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedPublication {
+    pub owner: String,
+    /// The ledger-owned record that proves the observation. For a head the
+    /// owning agent advanced without a new `file_pr`, this is the newly
+    /// registered descendant record rather than the older record it extends.
+    pub publication: PublishedHead,
+}
+
 /// Verify the current PR head against the same durable owner identity used by
 /// watcher reconciliation. This is intentionally fail-closed: a matching
 /// publication is not sufficient without a resolver identity, matching birth
 /// and parent branches, matching slice ownership, and valid invocation
 /// succession.
+///
+/// A head advanced by the owning agent on its own published PR branch is
+/// accepted only when it descends from a ledger-owned record whose complete
+/// owner identity still verifies. That repair head is registered before this
+/// returns, so every exact-head consumer (merge readiness, review gating) sees
+/// the same record the watcher observed.
 pub async fn verify_current_publication_ownership(
     project_dir: &Path,
     resolver: &AgentResolver,
@@ -441,7 +457,7 @@ pub async fn verify_current_publication_ownership(
     base_branch: &str,
     head_sha: &str,
 ) -> Result<()> {
-    verified_current_publication_owner(
+    verified_current_publication(
         project_dir,
         resolver,
         pr_number,
@@ -463,8 +479,36 @@ pub async fn verified_current_publication_owner(
     base_branch: &str,
     head_sha: &str,
 ) -> Result<String> {
+    Ok(verified_current_publication(
+        project_dir,
+        resolver,
+        pr_number,
+        head_branch,
+        base_branch,
+        head_sha,
+    )
+    .await?
+    .owner)
+}
+
+/// Resolve the publication record that proves an observed PR head.
+///
+/// The exact record always wins. When no exact record exists, a ledger-owned
+/// record for the same PR and branches may prove the head only when its full
+/// owner identity still verifies and the observed head descends from its
+/// recorded head. The descendant head is then registered with the predecessor's
+/// invocation provenance, preserving the append-only history and every
+/// exact-head check downstream.
+pub async fn verified_current_publication(
+    project_dir: &Path,
+    resolver: &AgentResolver,
+    pr_number: u64,
+    head_branch: &str,
+    base_branch: &str,
+    head_sha: &str,
+) -> Result<VerifiedPublication> {
     let heads = read_published_heads(project_dir).await?;
-    let publication = heads
+    if let Some(publication) = heads
         .iter()
         .filter(|head| head.matches_current(pr_number, head_branch, base_branch, head_sha))
         .max_by_key(|head| {
@@ -473,9 +517,72 @@ pub async fn verified_current_publication_owner(
                 head.invocation_succession.len(),
             )
         })
-        .ok_or_else(|| {
-            anyhow::anyhow!("no verified publication matches PR #{pr_number} and head {head_sha}")
-        })?;
+    {
+        let owner = verify_publication_identity(project_dir, resolver, publication).await?;
+        return Ok(VerifiedPublication {
+            owner,
+            publication: publication.clone(),
+        });
+    }
+
+    // The newest ledger-owned record for this PR and branch pair is the head a
+    // repair must descend from. Falling back to an older record would accept a
+    // rewrite relative to a head the owner already published.
+    let candidate = heads.iter().rev().find(|head| {
+        head.provenance == PublicationProvenance::LedgerOwned
+            && head.pr_number == pr_number
+            && head.head_branch == head_branch
+            && head.base_branch == base_branch
+            && !head.head_sha.trim().is_empty()
+            && head.head_sha != head_sha
+    });
+    let Some(candidate) = candidate else {
+        return Err(anyhow::anyhow!(
+            "no verified publication matches PR #{pr_number} and head {head_sha}"
+        ));
+    };
+    let owner = verify_publication_identity(project_dir, resolver, candidate).await?;
+    if !head_descends_from(project_dir, &candidate.head_sha, head_sha).await? {
+        return Err(anyhow::anyhow!(
+            "no verified publication matches PR #{pr_number} and head {head_sha}"
+        ));
+    }
+    let publication = descendant_publication(candidate, head_sha);
+    let disposition =
+        register_descendant_publication(project_dir, publication.clone(), &candidate.head_sha)
+            .await?;
+    if disposition == PublicationDisposition::Duplicate {
+        // A concurrent writer registered the observed head first. Return the
+        // durable record rather than the locally constructed copy so watcher
+        // evidence always reflects the persisted provenance.
+        let durable = read_published_heads(project_dir)
+            .await?
+            .into_iter()
+            .filter(|head| head.matches_current(pr_number, head_branch, base_branch, head_sha))
+            .max_by_key(|head| {
+                (
+                    head.provenance == PublicationProvenance::LedgerOwned,
+                    head.invocation_succession.len(),
+                )
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "registered publication for PR #{pr_number} and head {head_sha} disappeared"
+                )
+            })?;
+        return Ok(VerifiedPublication {
+            owner,
+            publication: durable,
+        });
+    }
+    Ok(VerifiedPublication { owner, publication })
+}
+
+async fn verify_publication_identity(
+    project_dir: &Path,
+    resolver: &AgentResolver,
+    publication: &PublishedHead,
+) -> Result<String> {
     let owner = publication_owner_matches(publication, None)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let owner_name = AgentName::try_from_str(owner)
@@ -504,6 +611,42 @@ pub async fn verified_current_publication_owner(
     )
     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     Ok(owner.to_string())
+}
+
+fn descendant_publication(predecessor: &PublishedHead, head_sha: &str) -> PublishedHead {
+    let mut publication = predecessor.clone();
+    publication.head_sha = head_sha.to_string();
+    publication
+}
+
+/// Prove the observed head descends from the recorded head.
+///
+/// Commit-ish values are restricted to plain hexadecimal object names so a
+/// forged registry value can never be parsed as a Git option. A repository
+/// that cannot answer fails closed instead of implying coverage.
+async fn head_descends_from(project_dir: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
+    let is_object_name = |value: &str| {
+        !value.is_empty()
+            && value.len() <= 64
+            && value.chars().all(|character| character.is_ascii_hexdigit())
+    };
+    if !is_object_name(ancestor) || !is_object_name(descendant) {
+        return Ok(false);
+    }
+    let output = tokio::process::Command::new("git")
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .current_dir(project_dir)
+        .output()
+        .await
+        .context("git merge-base --is-ancestor could not be started")?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => anyhow::bail!(
+            "git could not determine publication head ancestry: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    }
 }
 
 /// Recover a slice's PR number from the durable publication registry when the
@@ -588,7 +731,7 @@ pub fn resolve_live_pr_for_slice_with_abandonments(
 /// old publication when Forgejo has already confirmed a newer head.
 pub async fn publish_verified_head(
     project_dir: &Path,
-    mut publication: PublishedHead,
+    publication: PublishedHead,
 ) -> Result<PublicationDisposition> {
     publication.validate()?;
     let _guard = published_heads_lock().lock().await;
@@ -596,7 +739,66 @@ pub async fn publish_verified_head(
         schema_version: PUBLISHED_HEADS_SCHEMA_VERSION,
         heads: read_published_heads_locked(project_dir).await?,
     };
+    publish_verified_head_locked(project_dir, &mut file, publication).await
+}
 
+/// Register an already proven descendant head.
+///
+/// The caller proved identity and ancestry against `predecessor_head`. This
+/// re-checks the newest ledger-owned record under the registry lock, so a
+/// concurrent publication that landed between the read and the write cannot be
+/// silently bypassed by a rewrite relative to an older record.
+pub async fn register_descendant_publication(
+    project_dir: &Path,
+    publication: PublishedHead,
+    predecessor_head: &str,
+) -> Result<PublicationDisposition> {
+    publication.validate()?;
+    let _guard = published_heads_lock().lock().await;
+    let mut file = PublishedHeadsFile {
+        schema_version: PUBLISHED_HEADS_SCHEMA_VERSION,
+        heads: read_published_heads_locked(project_dir).await?,
+    };
+    if file.heads.iter().any(|existing| {
+        existing.matches_current(
+            publication.pr_number,
+            publication.head_branch.as_str(),
+            publication.base_branch.as_str(),
+            publication.head_sha.as_str(),
+        )
+    }) {
+        return Ok(PublicationDisposition::Duplicate);
+    }
+    let newest = file
+        .heads
+        .iter()
+        .rev()
+        .find(|head| {
+            head.provenance == PublicationProvenance::LedgerOwned
+                && head.pr_number == publication.pr_number
+                && head.head_branch == publication.head_branch
+                && head.base_branch == publication.base_branch
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "descendant publication for PR #{} has no ledger-owned predecessor",
+                publication.pr_number
+            )
+        })?;
+    if newest.head_sha != predecessor_head {
+        anyhow::bail!(
+            "publication head for PR #{} advanced during descendant proof",
+            publication.pr_number
+        );
+    }
+    publish_verified_head_locked(project_dir, &mut file, publication).await
+}
+
+async fn publish_verified_head_locked(
+    project_dir: &Path,
+    file: &mut PublishedHeadsFile,
+    mut publication: PublishedHead,
+) -> Result<PublicationDisposition> {
     if file.heads.iter().any(|existing| {
         existing.pr_number == publication.pr_number
             && (existing.head_branch != publication.head_branch
@@ -633,7 +835,7 @@ pub async fn publish_verified_head(
         file.heads.push(publication);
         PublicationDisposition::Added
     };
-    write_published_heads_locked(project_dir, &file).await?;
+    write_published_heads_locked(project_dir, file).await?;
     Ok(disposition)
 }
 
@@ -1224,6 +1426,308 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    fn publication_git(project_dir: &Path, arguments: &[&str]) -> String {
+        let output = exomonad_test_support::run_fixture_git_command(project_dir, arguments)
+            .unwrap_or_else(|error| panic!("git {arguments:?} failed: {error}"));
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    async fn descendant_publication_fixture(
+        identity_slice: &str,
+        current_invocation_id: &str,
+    ) -> (tempfile::TempDir, String, String, AgentResolver) {
+        use crate::services::agent_control::{AgentType, InvocationTrigger, Topology};
+        use crate::services::agent_resolver::AgentIdentityRecord;
+
+        let directory = tempfile::tempdir().unwrap();
+        let project_dir = directory.path();
+        exomonad_test_support::init_fixture_git_repository(project_dir)
+            .expect("fixture Git repository initializes");
+        publication_git(project_dir, &["config", "user.name", "Publication Test"]);
+        publication_git(
+            project_dir,
+            &["config", "user.email", "publication@example.invalid"],
+        );
+        std::fs::write(project_dir.join("work.txt"), "old\n").unwrap();
+        publication_git(project_dir, &["add", "work.txt"]);
+        publication_git(project_dir, &["commit", "-m", "old"]);
+        let old_head = publication_git(project_dir, &["rev-parse", "HEAD"]);
+        std::fs::write(project_dir.join("work.txt"), "repaired\n").unwrap();
+        publication_git(project_dir, &["add", "work.txt"]);
+        publication_git(project_dir, &["commit", "-m", "repair"]);
+        let repair_head = publication_git(project_dir, &["rev-parse", "HEAD"]);
+
+        let resolver = AgentResolver::load(project_dir.to_path_buf()).await;
+        resolver
+            .register(AgentIdentityRecord {
+                agent_name: AgentName::try_from_str("leaf-codex").unwrap(),
+                slug: crate::domain::Slug::try_from_str("feature-codex").unwrap(),
+                agent_type: AgentType::Codex,
+                birth_branch: crate::domain::BirthBranch::try_from_str("main.feature-codex")
+                    .unwrap(),
+                parent_branch: crate::domain::BirthBranch::try_from_str("main").unwrap(),
+                working_dir: PathBuf::from(".exo/worktrees/leaf-codex"),
+                display_name: "leaf-codex".to_string(),
+                topology: Topology::WorktreePerAgent,
+                model: None,
+                effort: None,
+                role_route: None,
+                ledger_owned: true,
+                slice_id: Some(identity_slice.to_string()),
+            })
+            .await
+            .unwrap();
+        let agent_dir = project_dir.join(".exo/agents/leaf-codex");
+        let record = crate::services::agent_control::start_invocation(
+            &agent_dir,
+            AgentType::Codex,
+            InvocationTrigger::Spawn,
+            RoutingInfo::window(crate::services::tmux_ipc::WindowId::parse("@42").unwrap()),
+            Some(43),
+            Some(old_head.clone()),
+        )
+        .await
+        .unwrap();
+        let mut invocation = serde_json::to_value(record).unwrap();
+        invocation["invocation_id"] = serde_json::json!(current_invocation_id);
+        tokio::fs::write(
+            agent_dir.join("invocation.json"),
+            serde_json::to_vec_pretty(&invocation).unwrap(),
+        )
+        .await
+        .unwrap();
+        (directory, old_head, repair_head, resolver)
+    }
+
+    async fn publish_old_ledger_head(project_dir: &Path, head_sha: &str) {
+        let mut publication = publication(head_sha);
+        publication.pr_number = 43;
+        publication.author_agent = Some("leaf-codex".to_string());
+        publication.provenance = PublicationProvenance::LedgerOwned;
+        publication.slice_id = Some("slice-a".to_string());
+        publication.invocation_id = Some("invocation-1".to_string());
+        publish_verified_head(project_dir, publication)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn descendant_repair_head_is_registered_with_owner_provenance() {
+        let (directory, old_head, repair_head, resolver) =
+            descendant_publication_fixture("slice-a", "invocation-1").await;
+        publish_old_ledger_head(directory.path(), &old_head).await;
+
+        let verified = verified_current_publication(
+            directory.path(),
+            &resolver,
+            43,
+            "main.feature-codex",
+            "main",
+            &repair_head,
+        )
+        .await
+        .unwrap();
+        assert_eq!(verified.owner, "leaf-codex");
+        assert_eq!(verified.publication.head_sha, repair_head);
+        assert_eq!(
+            verified.publication.invocation_id.as_deref(),
+            Some("invocation-1")
+        );
+
+        let heads = read_published_heads(directory.path()).await.unwrap();
+        assert_eq!(heads.len(), 2);
+        assert!(heads.iter().any(|head| head.head_sha == old_head));
+        assert!(heads.iter().any(|head| head.head_sha == repair_head));
+
+        verify_current_publication_ownership(
+            directory.path(),
+            &resolver,
+            43,
+            "main.feature-codex",
+            "main",
+            &repair_head,
+        )
+        .await
+        .unwrap();
+
+        let verified_again = verified_current_publication(
+            directory.path(),
+            &resolver,
+            43,
+            "main.feature-codex",
+            "main",
+            &repair_head,
+        )
+        .await
+        .unwrap();
+        assert_eq!(verified_again.publication.head_sha, repair_head);
+        assert_eq!(
+            read_published_heads(directory.path()).await.unwrap().len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn descendant_repair_head_preserves_recorded_succession_provenance() {
+        let (directory, old_head, repair_head, resolver) =
+            descendant_publication_fixture("slice-a", "invocation-2").await;
+        let mut old = publication(&old_head);
+        old.pr_number = 43;
+        old.author_agent = Some("leaf-codex".to_string());
+        old.provenance = PublicationProvenance::LedgerOwned;
+        old.slice_id = Some("slice-a".to_string());
+        old.invocation_id = Some("invocation-1".to_string());
+        old.invocation_succession.push(InvocationSuccession {
+            from_invocation_id: "invocation-1".to_string(),
+            to_invocation_id: "invocation-2".to_string(),
+            reason: SuccessionReason::SessionRecreate,
+            recorded_at: 1,
+        });
+        publish_verified_head(directory.path(), old).await.unwrap();
+
+        let verified = verified_current_publication(
+            directory.path(),
+            &resolver,
+            43,
+            "main.feature-codex",
+            "main",
+            &repair_head,
+        )
+        .await
+        .unwrap();
+        assert_eq!(verified.owner, "leaf-codex");
+        let heads = read_published_heads(directory.path()).await.unwrap();
+        let registered = heads
+            .iter()
+            .find(|head| head.head_sha == repair_head)
+            .expect("repair head is registered");
+        assert_eq!(registered.invocation_id.as_deref(), Some("invocation-1"));
+        assert!(registered
+            .invocation_succession
+            .iter()
+            .any(|succession| succession.to_invocation_id == "invocation-2"));
+    }
+
+    #[tokio::test]
+    async fn descendant_head_with_mismatched_owner_slice_is_refused() {
+        let (directory, old_head, repair_head, resolver) =
+            descendant_publication_fixture("slice-other", "invocation-1").await;
+        publish_old_ledger_head(directory.path(), &old_head).await;
+
+        let error = verified_current_publication(
+            directory.path(),
+            &resolver,
+            43,
+            "main.feature-codex",
+            "main",
+            &repair_head,
+        )
+        .await
+        .expect_err("a descendant head owned by another slice must not verify");
+        assert!(error
+            .to_string()
+            .contains("conflicts with registered slice"));
+        assert_eq!(
+            read_published_heads(directory.path()).await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn rewrite_relative_to_the_newest_publication_is_refused() {
+        let (directory, old_head, repair_head, resolver) =
+            descendant_publication_fixture("slice-a", "invocation-1").await;
+        publish_old_ledger_head(directory.path(), &old_head).await;
+        let mut repaired = publication(&repair_head);
+        repaired.pr_number = 43;
+        repaired.author_agent = Some("leaf-codex".to_string());
+        repaired.provenance = PublicationProvenance::LedgerOwned;
+        repaired.slice_id = Some("slice-a".to_string());
+        repaired.invocation_id = Some("invocation-1".to_string());
+        publish_verified_head(directory.path(), repaired)
+            .await
+            .unwrap();
+
+        publication_git(directory.path(), &["checkout", &old_head]);
+        std::fs::write(directory.path().join("other.txt"), "rewrite\n").unwrap();
+        publication_git(directory.path(), &["add", "other.txt"]);
+        publication_git(directory.path(), &["commit", "-m", "rewrite from old head"]);
+        let rewritten = publication_git(directory.path(), &["rev-parse", "HEAD"]);
+
+        let error = verified_current_publication(
+            directory.path(),
+            &resolver,
+            43,
+            "main.feature-codex",
+            "main",
+            &rewritten,
+        )
+        .await
+        .expect_err("a rewrite relative to the newest published head must not verify");
+        assert!(error
+            .to_string()
+            .contains("no verified publication matches"));
+        assert_eq!(
+            read_published_heads(directory.path()).await.unwrap().len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn descendant_registration_refuses_when_the_newest_predecessor_moved() {
+        let directory = tempfile::tempdir().unwrap();
+        publish_old_ledger_head(directory.path(), "head-a").await;
+        publish_old_ledger_head(directory.path(), "head-b").await;
+        let mut descendant = publication("head-c");
+        descendant.pr_number = 43;
+        descendant.author_agent = Some("leaf-codex".to_string());
+        descendant.provenance = PublicationProvenance::LedgerOwned;
+        descendant.slice_id = Some("slice-a".to_string());
+        descendant.invocation_id = Some("invocation-1".to_string());
+
+        let error = register_descendant_publication(directory.path(), descendant, "head-a")
+            .await
+            .expect_err("the newest registered head is not the proven predecessor");
+        assert!(error
+            .to_string()
+            .contains("advanced during descendant proof"));
+        assert_eq!(
+            read_published_heads(directory.path()).await.unwrap().len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn divergent_head_is_not_registered() {
+        let (directory, old_head, _repair_head, resolver) =
+            descendant_publication_fixture("slice-a", "invocation-1").await;
+        publish_old_ledger_head(directory.path(), &old_head).await;
+        let tree = publication_git(
+            directory.path(),
+            &["rev-parse", &format!("{old_head}^{{tree}}")],
+        );
+        let divergent =
+            publication_git(directory.path(), &["commit-tree", &tree, "-m", "divergent"]);
+
+        let error = verified_current_publication(
+            directory.path(),
+            &resolver,
+            43,
+            "main.feature-codex",
+            "main",
+            &divergent,
+        )
+        .await
+        .expect_err("a rewritten non-descendant head must not verify");
+        assert!(error
+            .to_string()
+            .contains("no verified publication matches"));
+        assert_eq!(
+            read_published_heads(directory.path()).await.unwrap().len(),
+            1
+        );
     }
 
     #[tokio::test]

@@ -479,6 +479,39 @@ def test_reconciliation_quarantines_conflicting_owner_and_head() -> None:
     assert result.next_action == "open_integrity_gate"
 
 
+def test_verified_owned_head_advance_is_not_a_review_conflict() -> None:
+    slice_state = replace(_slice(SliceStatus.IN_REVIEW), reviewed_head="old-head")
+    watcher = {
+        "found": True,
+        "pr_number": 42,
+        "head_sha": "new-head",
+        "head_branch": "task/slice-a",
+        "base_branch": "main",
+        "review_state": "pending_review",
+        "ci_status": "success",
+        "merged": False,
+        "publication_ownership_verified": True,
+        "publication_ownership_error": "",
+        "publication": {
+            "invocation_id": "inv-a",
+            "slice_id": "slice-a",
+            "author_agent": "agent-a",
+            "succession_invocation_ids": [],
+        },
+    }
+
+    result = reconcile_slice(
+        slice_state,
+        authoritative_owner_id="agent-a",
+        watcher=watcher,
+    )
+
+    assert result.conflicts == ()
+    assert result.next_action == "await_merge_event"
+    # An approval recorded for the previous head never authorizes the new head.
+    assert reconcile_merge_observation(slice_state, watcher).reconciliation is None
+
+
 def test_reconciliation_waits_without_authoritative_evidence() -> None:
     result = reconcile_slice(
         _slice(SliceStatus.IN_REVIEW),

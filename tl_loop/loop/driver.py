@@ -20738,10 +20738,7 @@ def _apply_reconciliation_observations(
                 and invocation_id
                 and (
                     current.publication is None
-                    or (
-                        current.publication.pr_number == publication.pr_number
-                        and current.publication.head_sha == head_sha
-                    )
+                    or current.publication.pr_number == publication.pr_number
                 )
             ):
                 attempt = publication.attempt
