@@ -131,23 +131,20 @@ vendor/notebooklm-mcp/.exo/
 .exo/inbox.db
 rust/exomonad-core/.exo/
 
-# Working notes (not committed)
-archive/
-notes-knot-atproto-push.md
-chainlink-*.md
-chainlink-notes.md
-CHAINLINK_NOTES.md
-.opencode/
-opencode/
-opencode-notes/
-opencode-notes.md
-OPENCODE_NOTES.md
-opencode-*.md
-
-# Committed OpenCode harness model tables and fixtures, not runtime state.
-!rust/exomonad/data/opencode/
-!rust/exomonad/data/opencode/**
-
+# Working notes (not committed). These live at the repository root; anchor every
+# pattern so a same-named source directory anywhere else in the tree (for example
+# rust/exomonad/data/opencode/) is not silently ignored.
+/archive/
+/notes-knot-atproto-push.md
+/chainlink-*.md
+/chainlink-notes.md
+/CHAINLINK_NOTES.md
+/.opencode/
+/opencode/
+/opencode-notes/
+/opencode-notes.md
+/OPENCODE_NOTES.md
+/opencode-*.md
 
 .lolearn
 .codex

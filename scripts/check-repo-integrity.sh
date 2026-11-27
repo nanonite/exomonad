@@ -77,6 +77,51 @@ check_sentinel() {
         >/dev/null 2>&1 || die "stable sentinel is missing from the tracked index: $sentinel"
 }
 
+# A directory-only .gitignore pattern with no path separator (for example
+# `opencode/`) matches a directory of that name at any depth, so it can hide a
+# tracked source directory such as rust/exomonad/data/opencode/. Only patterns
+# that are local to the repository root and that name a directory are considered;
+# `**/target/` and `docs/pdfs` are deliberately left to their authors.
+check_unanchored_ignore_patterns() {
+    local repository_root="$1"
+    local gitignore_path
+    local pattern_line
+    local pattern
+    local tracked_path
+    local relative_directory
+    local component
+    local components
+
+    gitignore_path="$repository_root/.gitignore"
+    [[ -f "$gitignore_path" ]] || return 0
+
+    while IFS= read -r pattern_line; do
+        [[ "$pattern_line" == *'/' ]] || continue
+        [[ "$pattern_line" == '!'* ]] && continue
+
+        pattern="${pattern_line%/}"
+        [[ "$pattern" == */* ]] && continue
+
+        while IFS= read -r -d '' tracked_path; do
+            relative_directory="${tracked_path%/*}"
+            [[ "$relative_directory" == "$tracked_path" ]] && continue
+            relative_directory="${relative_directory#*/}"
+            [[ "$relative_directory" == "${tracked_path%/*}" ]] && continue
+            [[ -z "$relative_directory" ]] && continue
+
+            IFS='/' read -r -a components <<<"$relative_directory"
+            for component in "${components[@]}"; do
+                # shellcheck disable=SC2254 # the pattern is an exclude rule
+                case "$component" in
+                    $pattern)
+                        die "unanchored .gitignore pattern '$pattern_line' hides tracked directory '$relative_directory', e.g. '$tracked_path'"
+                        ;;
+                esac
+            done
+        done < <(git_cmd -C "$repository_root" ls-files -z)
+    done <"$gitignore_path"
+}
+
 check_repository() {
     local repository_root="$1"
     local resolved_root
@@ -93,6 +138,8 @@ check_repository() {
 
     check_sentinel "$repository_root" "Cargo.toml"
     check_sentinel "$repository_root" "rust/exomonad-core/src/lib.rs"
+
+    check_unanchored_ignore_patterns "$repository_root"
 
     # These structural paths distinguish the ExoMonad tree from a tiny
     # synthetic fixture without relying on a repository-wide file count.
@@ -132,6 +179,24 @@ create_self_test_repository() {
         commit --quiet -m "self-test fixture"
 }
 
+# Reproduce the #1396 shape: a committed data directory named `opencode` below
+# the repository root, with the given .gitignore rule. The nested file is
+# force-added so the fixture can represent a file that was committed before the
+# broad ignore rule existed.
+add_nested_ignore_fixture() {
+    local repository_root="$1"
+    local gitignore_line="$2"
+
+    mkdir -p "$repository_root/rust/exomonad-core/data/opencode"
+    printf '{}\n' >"$repository_root/rust/exomonad-core/data/opencode/v1.0.0.json"
+    printf '%s\n' "$gitignore_line" >"$repository_root/.gitignore"
+
+    git_cmd -C "$repository_root" -c user.name=ExoMonad -c user.email=exomonad@example.invalid \
+        add -f -- .gitignore rust/exomonad-core/data/opencode/v1.0.0.json
+    git_cmd -C "$repository_root" -c user.name=ExoMonad -c user.email=exomonad@example.invalid \
+        commit --quiet -m "nested ignore fixture ($gitignore_line)"
+}
+
 expect_failure() {
     local description="$1"
     shift
@@ -148,6 +213,8 @@ run_self_test() {
     local external_root
     local collapsed_root
     local suspicious_root
+    local anchored_root
+    local unanchored_root
 
     temporary_root="$(mktemp -d "${TMPDIR:-/tmp}/exomonad-integrity.XXXXXX")"
     trap 'rm -rf -- "$temporary_root"' EXIT
@@ -156,6 +223,8 @@ run_self_test() {
     external_root="$temporary_root/external"
     collapsed_root="$temporary_root/collapsed"
     suspicious_root="$temporary_root/suspicious"
+    anchored_root="$temporary_root/anchored"
+    unanchored_root="$temporary_root/unanchored"
 
     create_self_test_repository "$healthy_root"
     create_self_test_repository "$external_root"
@@ -181,6 +250,19 @@ run_self_test() {
     git_cmd -C "$suspicious_root" config --local user.email "ci@test.local"
     expect_failure "repository with the fixture identity" \
         "$SCRIPT_PATH" --root "$suspicious_root"
+
+    # A root-anchored notes rule does not hide a same-named tracked directory.
+    cp -a -- "$healthy_root" "$anchored_root"
+    add_nested_ignore_fixture "$anchored_root" "/opencode/"
+    if ! "$SCRIPT_PATH" --root "$anchored_root" >/dev/null; then
+        die "self-test rejected an anchored root-only ignore pattern"
+    fi
+    printf 'self-test: accepted anchored root-only ignore pattern\n'
+
+    cp -a -- "$healthy_root" "$unanchored_root"
+    add_nested_ignore_fixture "$unanchored_root" "opencode/"
+    expect_failure "unanchored ignore pattern that hides a tracked directory" \
+        "$SCRIPT_PATH" --root "$unanchored_root"
 
     trap - EXIT
     printf 'Repository integrity self-test passed.\n'
