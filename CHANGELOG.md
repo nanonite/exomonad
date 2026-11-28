@@ -56,6 +56,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Route aggregate parent-branch CI failures through a bounded roles.tl judgment (#1160)
 
 ### Changed
+- Keep one-shot Claude output visible in the pane while capturing the usage envelope (#1419)
+- Capture available Codex and OpenCode usage in invocation-finished records (#1420)
 - Fail the TL-loop typecheck ratchet when the installed mypy differs from the baseline's recorded version (#1326)
 - Run the TL-loop typecheck ratchet once in `just pre-commit` through `just test` (#1326)
 - Pin TL-loop's mypy to the baseline-producing version and document regenerating the baseline with the pin (#1326)
@@ -76,6 +78,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Remove every redundant cast and `no-any-return` error from `tl_loop/**` in the strict mypy form (#1329)
 
 ### Fixed
+- Anchor working-notes ignore patterns to the repository root (#1396)
+- Document TL model validation during initialization (#1355)
+- Resume unfinished terminal assignments on the current accepted route (#1313)
+- Reconcile terminal resume history independently of historical route (#1312)
 - Fix blocked resume dispatch intent binding (#1542)
 - Make the accepted role-routing configuration identity depend on the effective harness, model and effort of each role only (`sha256:v2:`), with the source of each value recorded separately as audited provenance, so a standalone `exomonad serve` and an `init --continue` that repeats the same values as CLI flags agree instead of the host rejecting the launch as stale; the server reports its identity and provenance on `/health`, and `init` compares it before it releases any controller, refusing early with `role_configuration_not_accepted` or `role_configuration_unavailable` and touching no worker. Old `sha256:v1:` values stay opaque history, and a prelaunch configuration rejection already in the journal can be followed by one fresh linked attempt after a fresh human approval. [#1433]
 - Accept the genuine historical `resume_blocked_leaf` result, whose nested payload carries `success: true` beside `agent`, `invocation` and `chainlink_issue_id`, when proving a legacy terminal resume: the nested value must be exactly boolean `true` and the outer result `true`, and a false, non-boolean, missing or contradicted status or any other unknown key is still refused. The unit and init-recovery fixtures now emit that shape. [#1351]
