@@ -580,8 +580,9 @@ just e2e-role-config       # #1433 role-configuration preflight acceptance (ROLE
 just e2e-stored-proof      # #1433 retained v1 terminal-owner proof acceptance (STOREDPROOF-1..6)
 just e2e-stored-proof-literal  # #1433 literal retained v1 proof acceptance (LITERAL-1..5)
 just e2e-dispatch-collision    # #1511 reauthorized dispatch-declaration acceptance (DISPATCH-1..6)
+just e2e-stale-cleanup     # #1608/#1609 compiled stale-invocation + fresh-cleanup acceptance (STALEINV-1..6, FRESHCLEAN-1..5)
 ```
-Acceptance modes (`e2e-role-config`, `e2e-stored-proof`, `e2e-stored-proof-literal`, `e2e-dispatch-collision`, `e2e-recreated-leaf-recovery`, `e2e-tl-loop-active`), the `just test`/`rust-test`/`rust-test-all`/typecheck-ratchet rules, and tmux first-window environment tests are described in [docs/guides/e2e-acceptance.md](docs/guides/e2e-acceptance.md). New Rust test targets must be reachable from `just test` and `just rust-test-all`.
+Acceptance modes (`e2e-role-config`, `e2e-stored-proof`, `e2e-stored-proof-literal`, `e2e-dispatch-collision`, `e2e-stale-cleanup`, `e2e-recreated-leaf-recovery`, `e2e-tl-loop-active`), the `just test`/`rust-test`/`rust-test-all`/typecheck-ratchet rules, and tmux first-window environment tests are described in [docs/guides/e2e-acceptance.md](docs/guides/e2e-acceptance.md). New Rust test targets must be reachable from `just test` and `just rust-test-all`.
 
 ### E2E Test Pattern
 
@@ -640,6 +641,11 @@ All E2E tests live in `tests/e2e/{name}/` and follow the same structure:
   server. `E2E_ROLE_CONFIG_ONLY=1` likewise creates a run-scoped
   `TMUX_TMPDIR`, uses its own mock Forgejo and standalone server, and its
   cleanup verifies that the isolated tmux server did not survive.
+  `E2E_STALE_CLEANUP_ONLY=1` uses one run-scoped `TMUX_TMPDIR` across its
+  fixtures, starts with no server (step A6 starts exactly one run-owned server
+  to prove a present server is not absence), and asserts after each fixture and
+  at teardown that the isolated server did not survive and the default
+  `/tmp/tmux-*` socket is unchanged.
 
 **Adding a new E2E test:**
 1. Create `tests/e2e/{name}/run.sh` following the pattern above

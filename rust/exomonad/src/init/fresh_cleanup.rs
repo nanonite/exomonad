@@ -77,6 +77,7 @@ enum CleanupCommand {
 pub(crate) async fn run(args: CleanupArgs) -> Result<()> {
     match args.command {
         CleanupCommand::Inventory { project_root, out } => {
+            let project_root = absolute_project_root(project_root)?;
             let config = Config::discover_from(&project_root, &|_| None)?;
             let inventory =
                 build_inventory_with_probe(&project_root, &config, &CleanupProbe::default())
@@ -105,6 +106,7 @@ pub(crate) async fn run(args: CleanupArgs) -> Result<()> {
         } => {
             let bytes = std::fs::read(&inventory)
                 .with_context(|| format!("read inventory {}", inventory.display()))?;
+            let project_root = absolute_project_root(project_root)?;
             let observed: CleanupInventory = serde_json::from_slice(&bytes)
                 .with_context(|| format!("parse inventory {}", inventory.display()))?;
             if observed.fingerprint != inventory_fingerprint {
@@ -400,6 +402,32 @@ fn operation_id_from_authorization(authorization: &CleanupAuthorization) -> Resu
 
 fn cleanup_root(project_dir: &Path) -> PathBuf {
     project_dir.join(CLEANUP_ROOT)
+}
+
+/// Resolve the CLI's `--project-root` (default `.`) before any path is
+/// compared. Ordered identities record an absolute `working_dir`, so a
+/// relative root would make every ordered target look like a mismatched
+/// identity and every absolute leaf worktree look like it is outside the
+/// project. Resolving the root keeps the documented `exomonad cleanup ...`
+/// invocation working from the repository root without changing any gate.
+fn absolute_project_root(project_root: PathBuf) -> Result<PathBuf> {
+    let absolute = if project_root.is_absolute() {
+        project_root
+    } else {
+        std::env::current_dir()?.join(project_root)
+    };
+    // `Path` equality and `starts_with` compare `.` components literally, so a
+    // root of `.` would still make `/repo/./.exo/...` differ from the absolute
+    // `/repo/.exo/...` identity paths. Drop them while preserving `..` and the
+    // absolute prefix.
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        if matches!(component, std::path::Component::CurDir) {
+            continue;
+        }
+        normalized.push(component.as_os_str());
+    }
+    Ok(normalized)
 }
 
 fn operation_dir(project_dir: &Path, operation_id: &str) -> PathBuf {
@@ -1860,6 +1888,18 @@ mod tests {
     use crate::stale_invocation::{ProcessObservation, TmuxObservation};
     use std::process::Command;
     use tempfile::TempDir;
+
+    #[test]
+    fn cleanup_project_root_resolves_relative_paths_before_gate_comparisons() {
+        let current = std::env::current_dir().unwrap();
+        assert_eq!(absolute_project_root(PathBuf::from(".")).unwrap(), current);
+        assert_eq!(
+            absolute_project_root(PathBuf::from("nested/project")).unwrap(),
+            current.join("nested/project")
+        );
+        let absolute = PathBuf::from("/tmp/absolute-project");
+        assert_eq!(absolute_project_root(absolute.clone()).unwrap(), absolute);
+    }
 
     fn run_git(directory: &Path, args: &[&str]) -> String {
         let output = Command::new("git")

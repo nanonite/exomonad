@@ -79,6 +79,37 @@ resolver and its backward-compatibility contract are described in
 `docs/guides/changing-routes-mid-run.md`; the Docker-free syntax/compile checks
 are part of `just check-e2e-init-recovery`.
 
+`just e2e-stale-cleanup` closes the compiled-acceptance gap left by #1608 and
+#1609 and runs `tests/e2e/init-recovery/run.sh` with
+`E2E_STALE_CLEANUP_ONLY=1`. It reuses the Phase 0 build, fresh WASM, isolated
+HOME/Codex home and a run-scoped `TMUX_TMPDIR` whose isolated server is checked
+before and after the run. Mode A drives the real compiled
+`exomonad init --recreate --confirm-recreate` in a disposable repository with
+NO tmux server: a recorded-running ordered invocation whose recorded process
+identity is a genuinely dead PID is recovered, exactly one immutable
+`.exo/tl-loop/invocation-recovery/<agent>-<invocation>.json` is written, and
+the historical `invocation.json` bytes hash (before/after in the audit record)
+are unchanged. A live recorded PID, an old record with no process identity, and
+a present tmux server each refuse and remove nothing; a reused PID with
+different start ticks is a different process and recovers;
+`--recreate-dry-run` reports the same decision without writing a record, and a
+repeat destructive run records once. Mode B builds the three #1609 stale
+classes with generic names (a leaf with no durable identity, a closed PR whose
+recorded head differs from the actual branch head, and a positive-stage
+invocation recorded running with a dead process and tmux absent), proves plain
+recreate refuses, runs `exomonad cleanup inventory` and `exomonad cleanup
+apply` with exact targets, fingerprint and reason, and verifies backup refs at
+the actual heads, archived original bytes, removed worktrees/local branches,
+untouched main and unrelated dirty worktree, a stale authorization refusal, and
+an idempotent repeat apply. It then runs `init --recreate --confirm-recreate`
+and `init --start` from current main: the fresh run checkpoint is created from
+the new plan, its ledger cursor is seeded at the tail, and no row, dispatch, or
+effect for a retired slice is replayed or duplicated. It prints
+`STALEINV-1..6`, `STALEINV-ALL PASS`, `FRESHCLEAN-1..5`, and
+`FRESHCLEAN-ALL PASS`, and retains artifact fingerprints (operation record,
+journal, backup-ref shas, ledger segments) under
+`E2E_STALE_CLEANUP_RETAIN` when set.
+
 `just e2e-recreated-leaf-recovery` is non-interactive like
 `just e2e-tl-loop-active`: it builds the binary and WASM from this worktree,
 brings up its own disposable Forgejo, and prints one PASS/FAIL line per T-item.

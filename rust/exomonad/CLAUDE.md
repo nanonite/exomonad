@@ -98,7 +98,10 @@ with a reason naming what was unprovable: a live or unprovable non-skipped
 invocation, unverified unique commits, dirty worktrees, a missing identity for a
 leaf that is not durably merged, and protected PRs without `--force-recreate`.
 `--recreate-dry-run` builds the same plan and reports the same decisions without
-appending a recovery record.
+appending a recovery record. Startup classification recognizes every phase the
+shipped controller writes, including `tl_finalizing` and `tl_parked`, so
+`init --start` after a recreate that left a finalizing checkpoint does not fail
+as an unsupported checkpoint.
 
 #### Audited fresh-plan cleanup
 
@@ -121,7 +124,11 @@ Inventory is read-only and derives candidates and gates from the same
 `build_recreate_plan` observation code recreate uses. Each target has a stable
 id (`ordered:<branch>`, `leaf:<branch>`, `worktree:<path>`, `branch:<ref>`),
 its blocking reasons, and an evidence hash; the inventory has one fingerprint.
-Unowned worktrees and branches are listed but never cleanable. Apply
+A relative `--project-root` (the default `.`) is resolved to the process working
+directory and normalized before any identity or worktree comparison, so the
+documented invocation from the repository root compares the absolute durable
+paths ordered identities record. Unowned worktrees and branches are listed but
+never cleanable. Apply
 re-inventories under the init lifecycle lock and refuses, changing nothing, if
 the fingerprint or any named target's evidence hash changed, if a target is
 unknown, or if a target is not cleanable; it never touches an unnamed target.

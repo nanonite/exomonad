@@ -951,6 +951,16 @@ e2e-dispatch-collision:
 e2e-dispatch-interruptions:
     E2E_DISPATCH_INTERRUPT_ONLY=1 ./tests/e2e/init-recovery/run.sh
 
+# Run the #1608/#1609 compiled follow-up acceptance (#1610): the real compiled
+# `exomonad init --recreate --confirm-recreate` recovers a recorded-running
+# invocation whose process is provably dead while the run-owned tmux server is
+# absent, refuses live/unprovable/reused identities and a present server, and a
+# second disposable repository applies the audited `cleanup inventory|apply`
+# to the three stale classes, then starts a fresh run from current main with no
+# replay and no duplicate effects. Prints STALEINV-1..6 and FRESHCLEAN-1..5.
+e2e-stale-cleanup:
+    E2E_STALE_CLEANUP_ONLY=1 ./tests/e2e/init-recovery/run.sh
+
 # Check the init-recovery E2E harness without launching tmux
 check-e2e-init-recovery:
     bash -n tests/e2e/init-recovery/run.sh
@@ -960,6 +970,8 @@ check-e2e-init-recovery:
     bash -n tests/e2e/init-recovery/stored-proof-acceptance.sh
     bash -n tests/e2e/init-recovery/stored-proof-literal-acceptance.sh
     bash -n tests/e2e/init-recovery/dispatch-collision-acceptance.sh
+    bash -n tests/e2e/init-recovery/stale-cleanup-acceptance.sh
+    {{py}} -m py_compile tests/e2e/init-recovery/stale_cleanup_fixture.py tests/e2e/init-recovery/stale-cleanup-forgejo.py
     bash tests/e2e/init-recovery/check-init-process-group-kill.sh
     {{py}} -m py_compile tests/e2e/init-recovery/check_role_config_preflight.py tests/e2e/init-recovery/seed-stored-proof.py tests/e2e/init-recovery/check-stored-proof-negatives.py tests/e2e/init-recovery/check-dispatch-negatives.py tests/e2e/init-recovery/drive-refused-dispatch.py tests/e2e/init-recovery/rehash-dispatch-artifacts.py
     bash -n tests/e2e/init-recovery/tl-window-state.sh

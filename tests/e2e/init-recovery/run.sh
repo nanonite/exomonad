@@ -1825,10 +1825,11 @@ PY
 }
 
 e2e_phase "Phase 0" "Checking preconditions..."
-if [[ "${E2E_ROLE_CONFIG_ONLY:-0}" == "1" || "${E2E_STORED_PROOF_ONLY:-0}" == "1" || "${E2E_DISPATCH_COLLISION_ONLY:-0}" == "1" || "${E2E_DISPATCH_INTERRUPT_ONLY:-0}" == "1" ]]; then
-    # The role-configuration, stored-proof and dispatch-collision phases never
-    # shell out to ripgrep, so their fixed `./run.sh` contracts also work from a
-    # host shell that does not have rg on PATH. The other modes still require it.
+if [[ "${E2E_ROLE_CONFIG_ONLY:-0}" == "1" || "${E2E_STORED_PROOF_ONLY:-0}" == "1" || "${E2E_DISPATCH_COLLISION_ONLY:-0}" == "1" || "${E2E_DISPATCH_INTERRUPT_ONLY:-0}" == "1" || "${E2E_STALE_CLEANUP_ONLY:-0}" == "1" ]]; then
+    # The role-configuration, stored-proof, dispatch and stale-cleanup phases
+    # never shell out to ripgrep, so their fixed `./run.sh` contracts also work
+    # from a host shell that does not have rg on PATH. The other modes still
+    # require it.
     e2e_require_commands nix tmux git curl chainlink python3
 else
     e2e_require_commands nix tmux git curl rg chainlink python3
@@ -1853,7 +1854,8 @@ cleanup() {
             /tmp/exo1283-tmux.*|"${E2E_TMUX_TMPDIR_ROOT:-${TMPDIR:-/tmp}}"/exo1283-tmux.*|\
             /tmp/exo1433-literal-tmux.*|"${E2E_TMUX_TMPDIR_ROOT:-${TMPDIR:-/tmp}}"/exo1433-literal-tmux.*|\
             /tmp/exo1433-stored-tmux.*|"${E2E_TMUX_TMPDIR_ROOT:-${TMPDIR:-/tmp}}"/exo1433-stored-tmux.*|\
-            /tmp/exo1511-dispatch-tmux.*|"${E2E_TMUX_TMPDIR_ROOT:-${TMPDIR:-/tmp}}"/exo1511-dispatch-tmux.*)
+            /tmp/exo1511-dispatch-tmux.*|"${E2E_TMUX_TMPDIR_ROOT:-${TMPDIR:-/tmp}}"/exo1511-dispatch-tmux.*|\
+            /tmp/exo1610-stale-tmux.*|"${E2E_TMUX_TMPDIR_ROOT:-${TMPDIR:-/tmp}}"/exo1610-stale-tmux.*)
                 rm -rf -- "$AGGREGATE_TMUX_TMPDIR"
                 ;;
         esac
@@ -1998,6 +2000,27 @@ if [[ "${E2E_DISPATCH_INTERRUPT_ONLY:-0}" == "1" ]]; then
     done
     printf 'DISPATCH-INTERRUPT-ALL PASS\n'
     e2e_log "PASS: DISPATCH-INTERRUPT-ALL PASS"
+    exit 0
+fi
+
+# Stale-invocation recovery and fresh-plan cleanup acceptance (#1608/#1609
+# compiled follow-up, tracked as #1610). A run-owned tmux directory starts with
+# no server; the real compiled `exomonad init --recreate --confirm-recreate`
+# decides from the real socket state and /proc identity. A second disposable
+# repository carries the three stale cleanup classes, applies
+# `exomonad cleanup inventory|apply`, then starts a fresh run from current main
+# and proves the prior plan's slices are not replayed.
+if [[ "${E2E_STALE_CLEANUP_ONLY:-0}" == "1" ]]; then
+    AGGREGATE_TMUX_TMPDIR="$(mktemp -d "${E2E_TMUX_TMPDIR_ROOT:-${TMPDIR:-/tmp}}/exo1610-stale-tmux.XXXXXX")"
+    unset TMUX TMUX_PANE
+    export TMUX_TMPDIR="$AGGREGATE_TMUX_TMPDIR"
+    e2e_log "Stale-cleanup tmux server isolated to $TMUX_TMPDIR"
+    STALE_HOME="$WORK_DIR/stale-cleanup-home"
+    mkdir -p "$STALE_HOME/.exo"
+    bash "$SCRIPT_DIR/stale-cleanup-acceptance.sh" \
+        "$EXOMONAD_BIN" "$WORK_DIR/stale-cleanup" "$STALE_HOME" "$CODEX_HOME" \
+        "$PROJECT_ROOT" "$WASM_ARTIFACT_DIR"
+    e2e_log "PASS: STALEINV-ALL PASS and FRESHCLEAN-ALL PASS"
     exit 0
 fi
 

@@ -6361,7 +6361,7 @@ fn root_tl_needs_resume(project_dir: &Path, continue_mode: bool) -> Result<bool>
         // verdict; it does not treat the previous TLFailed label as authority.
         "tl_failed" => Ok(continue_mode || root_has_approved_ordered_recovery(&value)),
         "tl_planning" | "tl_dispatching" | "tl_running" | "tl_waiting" | "tl_merging"
-        | "tl_all_merged" | "tl_pr_filed" => Ok(true),
+        | "tl_all_merged" | "tl_pr_filed" | "tl_finalizing" | "tl_parked" => Ok(true),
         other => Err(anyhow::anyhow!(
             "unsupported TL checkpoint {}: unknown phase '{other}'",
             run_path.display()
@@ -15754,6 +15754,39 @@ mod tests {
 
         std::fs::write(root.join("run.json"), r#"{"fsm":{"phase":"tl_waiting"}}"#).unwrap();
         assert!(root_tl_needs_resume(dir.path(), true).unwrap());
+    }
+
+    #[test]
+    fn root_tl_needs_resume_recognizes_every_shipped_controller_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".exo/tl-loop/root");
+        std::fs::create_dir_all(&root).unwrap();
+        // The shipped controller's TLPhase set. `tl_finalizing` is a live
+        // finalization boundary and `tl_parked` still needs its TL window, so
+        // neither may be reported as an unsupported checkpoint.
+        for phase in [
+            "tl_planning",
+            "tl_dispatching",
+            "tl_running",
+            "tl_waiting",
+            "tl_merging",
+            "tl_all_merged",
+            "tl_pr_filed",
+            "tl_finalizing",
+            "tl_parked",
+        ] {
+            std::fs::write(
+                root.join("run.json"),
+                format!(r#"{{"fsm":{{"phase":"{phase}"}}}}"#),
+            )
+            .unwrap();
+            assert!(
+                root_tl_needs_resume(dir.path(), true).unwrap(),
+                "{phase} must request a TL window"
+            );
+        }
+        std::fs::write(root.join("run.json"), r#"{"fsm":{"phase":"tl_done"}}"#).unwrap();
+        assert!(!root_tl_needs_resume(dir.path(), true).unwrap());
     }
 
     #[test]
