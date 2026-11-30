@@ -147,6 +147,68 @@ pub struct TmuxServerIdentity {
     pub start_ticks: u64,
 }
 
+/// Positive observation of the selected tmux server's availability.
+///
+/// `Absent` is reserved for a proven absence: no server process, a missing
+/// socket file, or a refused connection on the socket. A socket that exists but
+/// cannot be inspected, a permission error, a malformed reply, or a failed
+/// `tmux` invocation is `Inaccessible` and never authorizes cleanup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TmuxServerAvailability {
+    Running { pid: u32 },
+    Absent { detail: String },
+    Inaccessible { detail: String },
+}
+
+/// Classify a failed tmux invocation's stderr.
+///
+/// Only the two server-absence shapes are `Absent`; every other failure keeps
+/// the conservative `Inaccessible` outcome.
+pub fn classify_tmux_server_failure(stderr: &str) -> TmuxServerAvailability {
+    let detail = stderr.trim().to_owned();
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("no server running")
+        || (lower.contains("error connecting to")
+            && (lower.contains("no such file or directory")
+                || lower.contains("connection refused")))
+    {
+        TmuxServerAvailability::Absent { detail }
+    } else {
+        TmuxServerAvailability::Inaccessible { detail }
+    }
+}
+
+/// Probe the selected tmux server without a session target.
+///
+/// This is the one read-only availability probe used by stale-invocation
+/// recovery: success yields the server PID, a proven absence yields `Absent`,
+/// and everything else (including a permission error on an existing socket)
+/// yields `Inaccessible`.
+pub async fn probe_tmux_server_availability() -> TmuxServerAvailability {
+    let output = tmux_command()
+        .args(["display-message", "-p", "#{pid}"])
+        .output()
+        .await;
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => {
+            return TmuxServerAvailability::Inaccessible {
+                detail: format!("failed to run tmux: {error}"),
+            };
+        }
+    };
+    if output.status.success() {
+        let raw = String::from_utf8_lossy(&output.stdout);
+        return match raw.trim().parse::<u32>() {
+            Ok(pid) if pid > 0 => TmuxServerAvailability::Running { pid },
+            _ => TmuxServerAvailability::Inaccessible {
+                detail: format!("tmux returned a malformed server PID: {}", raw.trim()),
+            },
+        };
+    }
+    classify_tmux_server_failure(&String::from_utf8_lossy(&output.stderr))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WindowStartupStatus {
     Ready,
@@ -402,6 +464,33 @@ pub async fn process_start_ticks(pid: u32) -> Result<u64> {
         .context("process stat lacks its start-time field")?
         .parse()
         .context("process start-time field is malformed")
+}
+
+/// Read a process start time, distinguishing "the PID is gone" from "the PID
+/// exists but cannot be inspected".
+///
+/// Recovery must never infer death from an unreadable or restricted `/proc`:
+/// `Ok(None)` means the PID is absent, while `Err` keeps the caller's gate.
+pub async fn read_process_start_ticks_if_present(pid: u32) -> Result<Option<u64>> {
+    let path = format!("/proc/{pid}/stat");
+    let stat = match tokio::fs::read_to_string(&path).await {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("inspect {path}")),
+    };
+    let fields = stat
+        .rsplit_once(')')
+        .context("process stat is malformed")?
+        .1
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    Ok(Some(
+        fields
+            .get(19)
+            .context("process stat lacks its start-time field")?
+            .parse()
+            .context("process start-time field is malformed")?,
+    ))
 }
 
 fn tmux_command() -> Command {
@@ -1660,6 +1749,57 @@ impl TmuxIpc {
         );
         debug!(session = %self.session_name, pane = %pane_id, exists, "Probed tmux pane liveness");
         Ok(exists)
+    }
+
+    /// Resolve the exact pane PID for a routing target, treating a retained
+    /// `remain-on-exit` pane as no process. Used to capture the durable
+    /// process identity of a newly launched invocation.
+    pub async fn routing_process_pid(&self, routing: &RoutingInfo) -> Result<Option<u32>> {
+        let output = tmux_command()
+            .args([
+                "list-panes",
+                "-a",
+                "-F",
+                "#{session_name}\t#{window_id}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}",
+            ])
+            .output()
+            .await
+            .context("Failed to run tmux list-panes for process identity")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if session_missing(&stderr) || server_unavailable(&stderr) {
+                return Ok(None);
+            }
+            anyhow::bail!("tmux process identity probe failed: {}", stderr.trim());
+        }
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            if fields.len() != 5 || fields[0] != self.session_name {
+                continue;
+            }
+            let window_matches = routing
+                .window_id
+                .as_ref()
+                .is_none_or(|window| fields[1] == window.as_str());
+            let pane_matches = routing
+                .pane_id
+                .as_ref()
+                .is_none_or(|pane| fields[2] == pane.as_str());
+            if !window_matches
+                || !pane_matches
+                || (routing.window_id.is_none() && routing.pane_id.is_none())
+            {
+                continue;
+            }
+            if fields[4] != "0" {
+                return Ok(None);
+            }
+            let pid = fields[3]
+                .parse::<u32>()
+                .context("tmux returned a malformed pane PID")?;
+            return Ok((pid > 0).then_some(pid));
+        }
+        Ok(None)
     }
 
     /// Return whether the process in the exact routed pane is still alive.

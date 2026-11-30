@@ -1,3 +1,7 @@
+use crate::stale_invocation::{
+    append_stale_invocation_recovery, classify_live_invocation, InvocationLiveness, LivenessProbe,
+    StaleInvocationEvidence,
+};
 use crate::{clean, opencode_models, uds_client};
 use anyhow::{anyhow, Context, Result};
 use exomonad::config::{
@@ -197,7 +201,16 @@ struct OrderedBranchObservation {
     worktree_branch: Option<String>,
     attached_worktree: Option<PathBuf>,
     dirty_worktree: bool,
+    /// Whether the recorded invocation still gates cleanup. A proven-stale
+    /// invocation is `false` here even while its historical record says
+    /// `running`.
     live_invocation: bool,
+    /// Human-readable reconciliation outcome. For a gate this is the exact
+    /// unprovable/live reason; for a recovery it names the proven evidence.
+    invocation_note: Option<String>,
+    /// Proven-stale evidence, appended once as an audited recovery record on
+    /// the destructive path.
+    stale_invocation: Option<StaleInvocationEvidence>,
     durable_slice: DurableSliceState,
     unique_commits: Option<u64>,
     publications: Vec<u64>,
@@ -250,8 +263,13 @@ impl OrderedBranchCleanup {
             OrderedBranchAction::Remove => "remove".to_owned(),
             OrderedBranchAction::Preserve(reason) => format!("preserve [GATE: {reason}]"),
         };
+        let invocation = observation
+            .invocation_note
+            .as_ref()
+            .map(|note| format!(", invocation={note}"))
+            .unwrap_or_default();
         format!(
-            "  {} -> {} (parent={}, identity={}, worktree={}, unique_commits={}, publication={})",
+            "  {} -> {} (parent={}, identity={}, worktree={}, unique_commits={}, publication={}{})",
             self.spec.branch,
             action,
             self.spec.parent_branch,
@@ -263,6 +281,7 @@ impl OrderedBranchCleanup {
             },
             unique_commits,
             publications,
+            invocation,
         )
     }
 }
@@ -481,7 +500,12 @@ fn ordered_branch_action(
         action: OrderedBranchAction::Preserve(reason.to_owned()),
     };
     if observation.live_invocation && observation.durable_slice != DurableSliceState::Skipped {
-        return Some(preserve("live ordered controller invocation"));
+        return Some(preserve(
+            observation
+                .invocation_note
+                .as_deref()
+                .unwrap_or("live ordered controller invocation"),
+        ));
     }
     if observation.dirty_worktree {
         return Some(preserve("dirty ordered controller worktree"));
@@ -874,6 +898,7 @@ async fn inspect_ordered_branch(
     publications: &[PublishedHead],
     protected: &[ProtectedPr],
     authorized_publications: &[u64],
+    probe: &LivenessProbe,
 ) -> Result<Option<OrderedBranchCleanup>> {
     let branch_exists = git_branch_exists(project_dir, &spec.branch)?;
     let agent_dir = project_dir.join(".exo/agents").join(&spec.agent_name);
@@ -904,10 +929,30 @@ async fn inspect_ordered_branch(
         .filter(|publication| branch_publications.contains(&publication.number))
         .map(|publication| publication.number)
         .collect::<Vec<_>>();
-    let live_invocation = read_invocation_conservatively(&agent_dir)
-        .await
-        .is_some_and(|invocation| invocation.is_live());
+    let invocation = read_invocation_conservatively(&agent_dir).await;
     let durable_slice = durable_ordered_slice_state(project_dir, &spec);
+    let mut live_invocation = invocation.as_ref().is_some_and(|record| record.is_live());
+    let mut invocation_note = None;
+    let mut stale_invocation = None;
+    if let Some(record) = invocation.as_ref().filter(|record| record.is_live()) {
+        // #1602 already ignores an invocation for a durably skipped slice.
+        // Reporting the same observation keeps that decision unchanged; only
+        // a non-skipped stage goes through stale-invocation reconciliation.
+        if durable_slice != DurableSliceState::Skipped {
+            match classify_live_invocation(&agent_dir, &spec.agent_name, record, probe).await? {
+                InvocationLiveness::NotLive => live_invocation = false,
+                InvocationLiveness::Live { reason } => {
+                    live_invocation = true;
+                    invocation_note = Some(reason);
+                }
+                InvocationLiveness::Stale { evidence } => {
+                    live_invocation = false;
+                    invocation_note = Some(evidence.summary());
+                    stale_invocation = Some(evidence);
+                }
+            }
+        }
+    }
     let observation = OrderedBranchObservation {
         branch_exists,
         agent_dir_exists: agent_dir.exists(),
@@ -917,6 +962,8 @@ async fn inspect_ordered_branch(
         attached_worktree,
         dirty_worktree: worktree_exists && worktree_is_dirty(&spec.worktree),
         live_invocation,
+        invocation_note,
+        stale_invocation,
         durable_slice,
         unique_commits,
         publications: branch_publications,
@@ -2094,6 +2141,15 @@ async fn build_recreate_plan(
     config: &Config,
     force: bool,
 ) -> Result<RecreatePlan> {
+    build_recreate_plan_with_probe(project_dir, config, force, &LivenessProbe::system()).await
+}
+
+async fn build_recreate_plan_with_probe(
+    project_dir: &Path,
+    config: &Config,
+    force: bool,
+    probe: &LivenessProbe,
+) -> Result<RecreatePlan> {
     let worktrees = recreate_worktree_paths(project_dir)?;
     let dirty_worktrees = worktrees
         .iter()
@@ -2206,6 +2262,7 @@ async fn build_recreate_plan(
                 &registry,
                 &protected,
                 &authorized_publications,
+                probe,
             )
             .await?
             {
@@ -2286,7 +2343,31 @@ async fn prepare_recreate(
             "refusing --recreate because protected PRs are present; pass --force-recreate together with --confirm-recreate to override"
         );
     }
+    record_stale_invocation_recoveries(project_dir, &plan).await?;
     Ok(Some(plan))
+}
+
+/// Append the audited recovery for every invocation the plan proved stale.
+///
+/// This runs only on the destructive path, after every other gate has passed,
+/// so a refused or dry-run plan never fabricates a recovery. `init` already
+/// holds `.exo/tl-loop/init-reconcile.lock` here, and each append is itself
+/// idempotent, so concurrent recreate/restart attempts cannot record twice.
+async fn record_stale_invocation_recoveries(project_dir: &Path, plan: &RecreatePlan) -> Result<()> {
+    for branch in &plan.ordered_branches {
+        let Some(evidence) = branch.observation.stale_invocation.as_ref() else {
+            continue;
+        };
+        append_stale_invocation_recovery(project_dir, evidence)
+            .await
+            .with_context(|| {
+                format!(
+                    "refusing --recreate: could not record the stale invocation recovery for {} ({})",
+                    branch.spec.branch, evidence.invocation_id
+                )
+            })?;
+    }
+    Ok(())
 }
 
 async fn destroy_recreate_resources(
@@ -2384,6 +2465,7 @@ async fn destroy_recreate_resources(
             &publications,
             &plan.protected,
             &authorized_publications,
+            &LivenessProbe::system(),
         )
         .await?
         else {
@@ -10027,6 +10109,7 @@ mod tests {
         DEFAULT_TL_DISPATCH_RETRY_BASE_DELAY_SECONDS, DEFAULT_TL_DISPATCH_RETRY_LIMIT,
         DEFAULT_TL_DISPATCH_RETRY_MAX_DELAY_SECONDS, TMUX_SESSION_MAX_CHARS,
     };
+    use crate::stale_invocation::{ProcessObservation, TmuxObservation};
     use exomonad_test_support::{
         assert_fixture_git_root, init_fixture_git_repository, run_fixture_git_command,
         TmuxTestServer,
@@ -12018,6 +12101,8 @@ mod tests {
             attached_worktree: None,
             dirty_worktree: false,
             live_invocation: false,
+            invocation_note: None,
+            stale_invocation: None,
             durable_slice: DurableSliceState::Unknown,
             unique_commits,
             publications: Vec::new(),
@@ -12692,11 +12777,501 @@ mod tests {
             .unwrap();
 
         assert_eq!(plan.ordered_branches.len(), 1);
+        let gate = plan.ordered_branches[0]
+            .gate()
+            .expect("a live invocation with no process proof must gate");
+        assert!(
+            gate.contains("live ordered controller invocation")
+                && gate.contains("no recorded process identity"),
+            "the gate must name exactly what is unprovable: {gate}"
+        );
+        assert!(plan.render().contains("invocation="));
+    }
+
+    fn stale_invocation_ordered_fixture() -> (tempfile::TempDir, OrderedBranchSpec, PathBuf) {
+        let temp = init_ordered_repo();
+        let plan_path = temp.path().join(".exo/tl-loop/plan.snapshot");
+        std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &plan_path,
+            br#"{"plan":{"sub_tls":[{"name":"stage","order":1,"plan":{}}]}}"#,
+        )
+        .unwrap();
+        write_durable_run_slices(
+            temp.path(),
+            &["root"],
+            serde_json::json!({
+                "stage": {"id": "stage", "status": "spawned", "branch": "main.stage"}
+            }),
+        );
+        let spec = ordered_repo_spec(temp.path(), "main.stage");
+        write_matching_ordered_identity(temp.path(), &spec);
+        let agent_dir = temp.path().join(".exo/agents/stage");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        (temp, spec, agent_dir)
+    }
+
+    /// Write a raw recorded-running invocation so the fixture can carry
+    /// process-identity evidence that the current code path would otherwise
+    /// only add after a real pane launch.
+    fn write_recorded_running_invocation(
+        agent_dir: &Path,
+        process: Option<serde_json::Value>,
+    ) -> Vec<u8> {
+        let mut value = serde_json::json!({
+            "invocation_id": "inv-stale-1608",
+            "runtime": "codex",
+            "trigger": "spawn",
+            "mode": "interactive",
+            "routing": {"window_id": "@42"},
+            "started_at": 1_790_000_000u64,
+            "ended_at": null,
+            "status": "running",
+            "generation": 3,
+            "branch": "main.stage",
+            "worktree": ".exo/worktrees/stage",
+        });
+        if let Some(process) = process {
+            value["process"] = process;
+        }
+        let bytes = serde_json::to_vec_pretty(&value).unwrap();
+        std::fs::write(agent_dir.join("invocation.json"), &bytes).unwrap();
+        bytes
+    }
+
+    fn recorded_boot_id() -> String {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .expect("Linux test host exposes the boot id")
+            .trim()
+            .to_owned()
+    }
+
+    fn stale_probe(tmux: TmuxObservation, process: ProcessObservation) -> LivenessProbe {
+        LivenessProbe::stubbed(tmux, process, None)
+    }
+
+    fn absent_tmux() -> TmuxObservation {
+        TmuxObservation::Absent {
+            detail: "no server running on /tmp/tmux-test".to_owned(),
+        }
+    }
+
+    fn dead_process() -> ProcessObservation {
+        ProcessObservation::Dead {
+            detail: "PID 999999999 is absent from /proc".to_owned(),
+        }
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn stale_invocation_recreate_recovers_confirmed_dead_process_when_tmux_absent() {
+        let (temp, _spec, agent_dir) = stale_invocation_ordered_fixture();
+        write_recorded_running_invocation(
+            &agent_dir,
+            Some(serde_json::json!({
+                "pid": 999_999_999u32,
+                "start_ticks": 41u64,
+                "boot_id": recorded_boot_id(),
+            })),
+        );
+        // TmuxTestServer owns the process-global EXOMONAD_TMUX_SOCKET turn and
+        // points it at a socket with no server, which is a real proven absence.
+        let _tmux = TmuxTestServer::new();
+
+        let plan = build_recreate_plan(temp.path(), &Config::default(), false)
+            .await
+            .unwrap();
+
+        let branch = &plan.ordered_branches[0];
+        assert!(
+            !branch.observation.live_invocation,
+            "a proven-stale invocation must not gate: {}",
+            plan.render()
+        );
         assert_eq!(
-            plan.ordered_branches[0].gate(),
-            Some("live ordered controller invocation"),
+            branch.action,
+            OrderedBranchAction::Remove,
             "{}",
             plan.render()
+        );
+        assert!(plan.render().contains("stale invocation inv-stale-1608"));
+        assert!(plan.render().contains("tmux server absent"));
+    }
+
+    #[tokio::test]
+    async fn stale_invocation_gate_keeps_a_live_recorded_process() {
+        let (temp, _spec, agent_dir) = stale_invocation_ordered_fixture();
+        write_recorded_running_invocation(
+            &agent_dir,
+            Some(serde_json::json!({"pid": 4242u32, "start_ticks": 77u64})),
+        );
+
+        let plan = build_recreate_plan_with_probe(
+            temp.path(),
+            &Config::default(),
+            false,
+            &stale_probe(
+                absent_tmux(),
+                ProcessObservation::Live {
+                    observed_start_ticks: 77,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+        let gate = plan.ordered_branches[0].gate().expect("live process gates");
+        assert!(gate.contains("still running"), "{gate}");
+        assert!(plan.render().contains("invocation="));
+    }
+
+    #[tokio::test]
+    async fn stale_invocation_gate_keeps_missing_process_identity() {
+        let (temp, _spec, agent_dir) = stale_invocation_ordered_fixture();
+        write_recorded_running_invocation(&agent_dir, None);
+
+        let plan = build_recreate_plan_with_probe(
+            temp.path(),
+            &Config::default(),
+            false,
+            &stale_probe(absent_tmux(), dead_process()),
+        )
+        .await
+        .unwrap();
+
+        let gate = plan.ordered_branches[0]
+            .gate()
+            .expect("missing process identity gates");
+        assert!(gate.contains("no recorded process identity"), "{gate}");
+    }
+
+    #[tokio::test]
+    async fn stale_invocation_gate_keeps_unprovable_recorded_process() {
+        let (temp, _spec, agent_dir) = stale_invocation_ordered_fixture();
+        write_recorded_running_invocation(
+            &agent_dir,
+            Some(serde_json::json!({"pid": 4242u32, "start_ticks": 77u64})),
+        );
+
+        let plan = build_recreate_plan_with_probe(
+            temp.path(),
+            &Config::default(),
+            false,
+            &stale_probe(
+                absent_tmux(),
+                ProcessObservation::Unprovable {
+                    detail: "PID 4242 could not be inspected: Permission denied".to_owned(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+        let gate = plan.ordered_branches[0]
+            .gate()
+            .expect("an unreadable process gates");
+        assert!(gate.contains("liveness is unprovable"), "{gate}");
+        assert!(gate.contains("Permission denied"), "{gate}");
+    }
+
+    #[tokio::test]
+    async fn stale_invocation_gate_keeps_inaccessible_tmux() {
+        let (temp, _spec, agent_dir) = stale_invocation_ordered_fixture();
+        write_recorded_running_invocation(
+            &agent_dir,
+            Some(serde_json::json!({"pid": 4242u32, "start_ticks": 77u64})),
+        );
+
+        let plan = build_recreate_plan_with_probe(
+            temp.path(),
+            &Config::default(),
+            false,
+            &stale_probe(
+                TmuxObservation::Inaccessible {
+                    detail: "error connecting to socket (Permission denied)".to_owned(),
+                },
+                ProcessObservation::Dead {
+                    detail: "PID 4242 is absent from /proc".to_owned(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+        let gate = plan.ordered_branches[0]
+            .gate()
+            .expect("an inaccessible tmux socket gates");
+        assert!(gate.contains("absence is unprovable"), "{gate}");
+        assert!(gate.contains("Permission denied"), "{gate}");
+    }
+
+    #[tokio::test]
+    async fn stale_invocation_gate_keeps_running_tmux_server() {
+        let (temp, _spec, agent_dir) = stale_invocation_ordered_fixture();
+        write_recorded_running_invocation(
+            &agent_dir,
+            Some(serde_json::json!({"pid": 4242u32, "start_ticks": 77u64})),
+        );
+
+        let plan = build_recreate_plan_with_probe(
+            temp.path(),
+            &Config::default(),
+            false,
+            &stale_probe(
+                TmuxObservation::Running {
+                    detail: "tmux server PID 900 is running".to_owned(),
+                },
+                dead_process(),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let gate = plan.ordered_branches[0]
+            .gate()
+            .expect("a running tmux server gates");
+        assert!(gate.contains("absence is not established"), "{gate}");
+    }
+
+    #[tokio::test]
+    async fn stale_invocation_recovered_pid_reuse_is_proven_stale() {
+        let (temp, _spec, agent_dir) = stale_invocation_ordered_fixture();
+        write_recorded_running_invocation(
+            &agent_dir,
+            Some(serde_json::json!({"pid": 4242u32, "start_ticks": 77u64})),
+        );
+
+        let plan = build_recreate_plan_with_probe(
+            temp.path(),
+            &Config::default(),
+            false,
+            &stale_probe(
+                absent_tmux(),
+                ProcessObservation::DifferentProcess {
+                    observed_start_ticks: 99,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+        let branch = &plan.ordered_branches[0];
+        assert!(!branch.observation.live_invocation, "{}", plan.render());
+        assert_eq!(branch.action, OrderedBranchAction::Remove);
+        assert!(plan.render().contains("different process"));
+    }
+
+    #[tokio::test]
+    async fn stale_invocation_gate_keeps_live_independent_worker_pane() {
+        let (temp, _spec, agent_dir) = stale_invocation_ordered_fixture();
+        write_recorded_running_invocation(
+            &agent_dir,
+            Some(serde_json::json!({"pid": 4242u32, "start_ticks": 77u64})),
+        );
+        let probe = LivenessProbe::stubbed(
+            absent_tmux(),
+            dead_process(),
+            Some("worker pane %7 still hosts invocation inv-stale-1608".to_owned()),
+        );
+
+        let plan = build_recreate_plan_with_probe(temp.path(), &Config::default(), false, &probe)
+            .await
+            .unwrap();
+
+        let gate = plan.ordered_branches[0]
+            .gate()
+            .expect("independent worker evidence gates");
+        assert!(gate.contains("independent worker/pane"), "{gate}");
+    }
+
+    #[test]
+    fn stale_invocation_tmux_failure_classifier_distinguishes_absence_from_inaccessibility() {
+        use exomonad_core::services::tmux_ipc::{
+            classify_tmux_server_failure, TmuxServerAvailability,
+        };
+        for absent in [
+            "no server running on /tmp/tmux-1000/default",
+            "error connecting to /tmp/x.sock (No such file or directory)",
+            "error connecting to /tmp/x.sock (Connection refused)",
+        ] {
+            assert!(
+                matches!(
+                    classify_tmux_server_failure(absent),
+                    TmuxServerAvailability::Absent { .. }
+                ),
+                "{absent} must be proven absence"
+            );
+        }
+        for inaccessible in [
+            "error connecting to /tmp/x.sock (Permission denied)",
+            "error connecting to /tmp/x.sock (Operation not permitted)",
+            "usage: tmux display-message",
+        ] {
+            assert!(
+                matches!(
+                    classify_tmux_server_failure(inaccessible),
+                    TmuxServerAvailability::Inaccessible { .. }
+                ),
+                "{inaccessible} must not prove absence"
+            );
+        }
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn stale_invocation_dry_run_matches_destructive_and_records_once() {
+        let (temp, _spec, agent_dir) = stale_invocation_ordered_fixture();
+        let invocation_bytes = write_recorded_running_invocation(
+            &agent_dir,
+            Some(serde_json::json!({
+                "pid": 999_999_999u32,
+                "start_ticks": 41u64,
+                "boot_id": recorded_boot_id(),
+            })),
+        );
+        let _tmux = TmuxTestServer::new();
+        let recovery_dir = temp.path().join(".exo/tl-loop/invocation-recovery");
+
+        let dry = prepare_recreate(temp.path(), &Config::default(), true, false, true, false)
+            .await
+            .unwrap();
+        assert!(dry.is_none(), "a dry run never proceeds to destruction");
+        assert!(
+            !recovery_dir.exists() || std::fs::read_dir(&recovery_dir).unwrap().next().is_none(),
+            "a dry run must not append a recovery record"
+        );
+
+        let plan = prepare_recreate(temp.path(), &Config::default(), true, false, false, false)
+            .await
+            .unwrap()
+            .expect("destructive plan");
+        assert_eq!(plan.ordered_branches[0].action, OrderedBranchAction::Remove);
+        assert!(plan.render().contains("stale invocation inv-stale-1608"));
+        assert_eq!(
+            std::fs::read(agent_dir.join("invocation.json")).unwrap(),
+            invocation_bytes,
+            "the historical invocation bytes must be preserved"
+        );
+        let first_records = std::fs::read_dir(&recovery_dir).unwrap().count();
+        assert_eq!(first_records, 1, "exactly one recovery record");
+        let first_bytes = std::fs::read(
+            std::fs::read_dir(&recovery_dir)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path(),
+        )
+        .unwrap();
+
+        let again = prepare_recreate(temp.path(), &Config::default(), true, false, false, false)
+            .await
+            .unwrap()
+            .expect("repeat destructive plan");
+        assert_eq!(
+            again.ordered_branches[0].action,
+            OrderedBranchAction::Remove
+        );
+        assert_eq!(
+            std::fs::read_dir(&recovery_dir).unwrap().count(),
+            1,
+            "a repeat recovery must not append a second record"
+        );
+        let second_bytes = std::fs::read(
+            std::fs::read_dir(&recovery_dir)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path(),
+        )
+        .unwrap();
+        assert_eq!(first_bytes, second_bytes, "the first record is retained");
+        let record: serde_json::Value = serde_json::from_slice(&second_bytes).unwrap();
+        assert_eq!(
+            record["invocation_before_sha256"],
+            record["invocation_after_sha256"]
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_invocation_concurrent_recovery_appends_once() {
+        use crate::stale_invocation::append_stale_invocation_recovery;
+        let (temp, _spec, agent_dir) = stale_invocation_ordered_fixture();
+        write_recorded_running_invocation(
+            &agent_dir,
+            Some(serde_json::json!({"pid": 4242u32, "start_ticks": 77u64})),
+        );
+        let plan = build_recreate_plan_with_probe(
+            temp.path(),
+            &Config::default(),
+            false,
+            &stale_probe(absent_tmux(), dead_process()),
+        )
+        .await
+        .unwrap();
+        let evidence = plan.ordered_branches[0]
+            .observation
+            .stale_invocation
+            .clone()
+            .expect("stale evidence");
+        let project = temp.path().to_path_buf();
+        let left = {
+            let project = project.clone();
+            let evidence = evidence.clone();
+            tokio::spawn(async move { append_stale_invocation_recovery(&project, &evidence).await })
+        };
+        let right = {
+            let project = project.clone();
+            let evidence = evidence.clone();
+            tokio::spawn(async move { append_stale_invocation_recovery(&project, &evidence).await })
+        };
+        left.await.unwrap().unwrap();
+        right.await.unwrap().unwrap();
+        let recovery_dir = project.join(".exo/tl-loop/invocation-recovery");
+        assert_eq!(std::fs::read_dir(&recovery_dir).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_invocation_recovery_refuses_changed_invocation_bytes() {
+        use crate::stale_invocation::append_stale_invocation_recovery;
+        let (temp, _spec, agent_dir) = stale_invocation_ordered_fixture();
+        write_recorded_running_invocation(
+            &agent_dir,
+            Some(serde_json::json!({"pid": 4242u32, "start_ticks": 77u64})),
+        );
+        let plan = build_recreate_plan_with_probe(
+            temp.path(),
+            &Config::default(),
+            false,
+            &stale_probe(absent_tmux(), dead_process()),
+        )
+        .await
+        .unwrap();
+        let evidence = plan.ordered_branches[0]
+            .observation
+            .stale_invocation
+            .clone()
+            .expect("stale evidence");
+        let mut changed = serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(agent_dir.join("invocation.json")).unwrap(),
+        )
+        .unwrap();
+        changed["status"] = serde_json::json!("exited");
+        std::fs::write(
+            agent_dir.join("invocation.json"),
+            serde_json::to_vec_pretty(&changed).unwrap(),
+        )
+        .unwrap();
+
+        let error = append_stale_invocation_recovery(temp.path(), &evidence)
+            .await
+            .expect_err("changed bytes must not be recovered");
+        assert!(
+            error
+                .to_string()
+                .contains("changed after the stale decision"),
+            "{error}"
         );
     }
 

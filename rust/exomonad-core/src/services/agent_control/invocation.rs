@@ -307,6 +307,47 @@ where
     }
 }
 
+/// Durable identity of the process that hosts one invocation attempt.
+///
+/// A recorded `running` status is not proof that the process still exists: the
+/// numeric PID may have been reused after a reboot or after the process
+/// exited. `start_ticks` is the kernel's process start time and `boot_id`
+/// scopes it to one boot, so a later observer can prove "this is still the
+/// same process" or "this PID now belongs to a different process". Records
+/// written before this field existed decode with no process identity and are
+/// treated as unprovable rather than dead.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InvocationProcessIdentity {
+    /// PID of the process recorded at launch (normally the tmux pane process).
+    pub pid: u32,
+    /// `/proc/<pid>/stat` start-time field observed with the record.
+    pub start_ticks: u64,
+    /// Kernel boot id under which `start_ticks` was observed, when readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+}
+
+/// Read the current kernel boot id, used to scope a process start time.
+pub fn current_boot_id() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// Capture the durable process identity for a PID that is already known.
+pub async fn capture_process_identity(pid: u32) -> Result<InvocationProcessIdentity> {
+    if pid == 0 {
+        return Err(anyhow::anyhow!("cannot capture process identity for PID 0"));
+    }
+    let start_ticks = crate::services::tmux_ipc::process_start_ticks(pid).await?;
+    Ok(InvocationProcessIdentity {
+        pid,
+        start_ticks,
+        boot_id: current_boot_id(),
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InvocationUsage {
     /// Prompt tokens including cache creation and cache reads, matching the
@@ -385,6 +426,11 @@ pub struct InvocationRecord {
     /// authoritative per-invocation source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<InvocationUsage>,
+    /// Durable identity of the process that hosts this attempt. Absent on
+    /// records written before the field existed; an absent value is
+    /// unprovable and never proof of death.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<InvocationProcessIdentity>,
 }
 
 impl InvocationRecord {
@@ -1171,6 +1217,41 @@ pub async fn read_invocation_conservatively(agent_dir: &Path) -> Option<Invocati
     }
 }
 
+/// Attach the durable process identity to the current live invocation.
+///
+/// Spawn paths write the invocation record before the pane process has been
+/// observed, so this additive step records the PID/start-time proof for the
+/// exact generation. It refuses to change a terminal or superseded record, and
+/// a failure leaves the record unprovable (never dead) for later recovery.
+pub async fn record_invocation_process_identity(
+    agent_dir: &Path,
+    invocation_id: &str,
+    process: InvocationProcessIdentity,
+) -> Result<InvocationRecord> {
+    let _guard = mutation_lock().lock().await;
+    let mut record = read_locked(agent_dir)
+        .await?
+        .context("cannot record process identity without an invocation record")?;
+    if record.invocation_id != invocation_id {
+        return Err(anyhow::anyhow!(
+            "the invocation changed before its process identity was recorded"
+        ));
+    }
+    if !record.is_live() {
+        return Err(anyhow::anyhow!(
+            "cannot record process identity for a terminal invocation"
+        ));
+    }
+    if process.pid == 0 || process.start_ticks == 0 {
+        return Err(anyhow::anyhow!(
+            "refusing to record an incomplete process identity"
+        ));
+    }
+    record.process = Some(process);
+    write_atomic(agent_dir, &record).await?;
+    Ok(record)
+}
+
 /// Start a new process attempt for the existing agent identity.
 pub async fn start_invocation(
     agent_dir: &Path,
@@ -1230,6 +1311,7 @@ async fn start_invocation_with_context(
         recovery_round: 0,
         authorization_source: None,
         usage: None,
+        process: None,
     };
     retire_adoption_receipt(agent_dir).await?;
     write_atomic(agent_dir, &record).await?;
@@ -1493,6 +1575,7 @@ pub async fn start_invocation_with_provenance_and_context_and_mode_with_id_guard
         launch_command_source,
         config_sources,
         usage: None,
+        process: None,
     };
     retire_adoption_receipt(agent_dir).await?;
     write_atomic(agent_dir, &record).await?;

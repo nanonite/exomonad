@@ -33,6 +33,7 @@ mod opencode_models;
 mod plan;
 mod revert;
 mod serve;
+mod stale_invocation;
 mod uds_client;
 
 use exomonad::config;

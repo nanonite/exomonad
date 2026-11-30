@@ -1538,6 +1538,7 @@ mod tests {
 
     fn invocation(invocation_id: &str, generation: u64) -> InvocationRecord {
         InvocationRecord {
+            process: None,
             invocation_id: invocation_id.to_string(),
             runtime: AgentType::OpenCode,
             trigger: InvocationTrigger::Spawn,

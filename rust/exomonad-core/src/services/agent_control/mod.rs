@@ -36,15 +36,15 @@ pub use controller_lifecycle::{
     ROOT_CONTROLLER_PENDING_OWNERSHIP_RELATIVE_PATH, WORKSPACE_SHUTDOWN_RELATIVE_PATH,
 };
 pub use invocation::{
-    finish_invocation, finish_invocation_and_tombstone,
+    capture_process_identity, finish_invocation, finish_invocation_and_tombstone,
     finish_invocation_and_tombstone_with_context, read_invocation, read_invocation_conservatively,
-    start_invocation, start_invocation_with_provenance,
+    record_invocation_process_identity, start_invocation, start_invocation_with_provenance,
     start_invocation_with_provenance_and_context,
     start_invocation_with_provenance_and_context_and_mode, InvocationExitContext,
     InvocationFinishResult, InvocationIdentityContext, InvocationMetadata, InvocationMode,
-    InvocationRecord, InvocationStatus, InvocationTrigger, InvocationUsage, LaunchCommandSource,
-    RecoveryAuthorization, RecoveryInvocationLineage, RoleRouteProvenance, RouteConfigSources,
-    INVOCATION_FILENAME, INVOCATION_USAGE_FILENAME,
+    InvocationProcessIdentity, InvocationRecord, InvocationStatus, InvocationTrigger,
+    InvocationUsage, LaunchCommandSource, RecoveryAuthorization, RecoveryInvocationLineage,
+    RoleRouteProvenance, RouteConfigSources, INVOCATION_FILENAME, INVOCATION_USAGE_FILENAME,
 };
 pub use usage_source::{
     record_hook_usage, usage_from_codex_rollout, usage_from_codex_stop_payload,
@@ -2005,6 +2005,46 @@ impl<
             );
         }
         let effective_routing = RoutingInfo::read_from_dir(&agent_config_dir).await?;
+        // Record the exact process that hosts this attempt, additively after
+        // the invocation exists. A pane that has already exited, a tmux probe
+        // failure, or an unreadable `/proc` leaves the identity absent, which
+        // later recovery treats as unprovable rather than dead.
+        if let Ok(tmux) = self.tmux() {
+            match tmux.routing_process_pid(&effective_routing).await {
+                Ok(Some(pid)) => match invocation::capture_process_identity(pid).await {
+                    Ok(process) => {
+                        if let Err(error) = invocation::record_invocation_process_identity(
+                            &agent_config_dir,
+                            &invocation.invocation_id,
+                            process,
+                        )
+                        .await
+                        {
+                            warn!(
+                                agent = %agent_name,
+                                %error,
+                                "Could not record durable invocation process identity"
+                            );
+                        }
+                    }
+                    Err(error) => warn!(
+                        agent = %agent_name,
+                        pid,
+                        %error,
+                        "Could not capture durable invocation process identity"
+                    ),
+                },
+                Ok(None) => debug!(
+                    agent = %agent_name,
+                    "Routing target has no live pane process to record"
+                ),
+                Err(error) => warn!(
+                    agent = %agent_name,
+                    %error,
+                    "Could not resolve invocation pane process identity"
+                ),
+            }
+        }
         if effective_routing.window_id.is_some() || effective_routing.pane_id.is_some() {
             match self.tmux() {
                 Ok(tmux) => match tmux.routing_owner(&effective_routing).await {

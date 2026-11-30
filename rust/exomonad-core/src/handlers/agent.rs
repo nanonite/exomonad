@@ -7197,6 +7197,7 @@ mod tests {
             .await
             .expect("persist successor routing owner");
         let invocation = InvocationRecord {
+            process: None,
             build: crate::services::agent_control::invocation::BUILD_IDENTITY.to_string(),
             launch_command: None,
             launch_command_source: None,
@@ -7235,6 +7236,7 @@ mod tests {
         )
         .expect("persist live successor invocation");
         let prior = InvocationRecord {
+            process: None,
             build: crate::services::agent_control::invocation::BUILD_IDENTITY.to_string(),
             launch_command: None,
             launch_command_source: None,
@@ -8817,6 +8819,7 @@ mod tests {
             slice_id: Some("issue-814-substitution-model-kani".to_string()),
         };
         let invocation = InvocationRecord {
+            process: None,
             build: crate::services::agent_control::invocation::BUILD_IDENTITY.to_string(),
             launch_command: None,
             launch_command_source: None,
@@ -9145,6 +9148,7 @@ mod tests {
     #[test]
     fn repeated_resume_requires_a_new_invocation_generation() {
         let current = InvocationRecord {
+            process: None,
             build: crate::services::agent_control::invocation::BUILD_IDENTITY.to_string(),
             launch_command: None,
             launch_command_source: None,
@@ -9180,6 +9184,7 @@ mod tests {
             usage: None,
         };
         let same_generation = InvocationRecord {
+            process: None,
             build: crate::services::agent_control::invocation::BUILD_IDENTITY.to_string(),
             launch_command: None,
             launch_command_source: None,
@@ -9188,6 +9193,7 @@ mod tests {
             ..current.clone()
         };
         let previous = InvocationRecord {
+            process: None,
             build: crate::services::agent_control::invocation::BUILD_IDENTITY.to_string(),
             launch_command: None,
             launch_command_source: None,
@@ -9219,6 +9225,7 @@ mod tests {
             slice_id: Some("issue-814".to_string()),
         };
         let invocation = InvocationRecord {
+            process: None,
             build: crate::services::agent_control::invocation::BUILD_IDENTITY.to_string(),
             launch_command: None,
             launch_command_source: None,

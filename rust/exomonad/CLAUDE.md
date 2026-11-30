@@ -81,11 +81,23 @@ Recreate branch cleanup reads the durable run checkpoints under
 `.exo/tl-loop/<run-scope>/run.json`: an invocation that still reads `running`
 for a durably `skipped` slice is stale and does not count as live, and a
 durably `merged` leaf does not gate on a missing
-`.exo/agents/<agent>/identity.json`. Every other gate still refuses: a live
-invocation for a non-skipped slice, unverified unique commits, dirty
-worktrees, a missing identity for a leaf that is not durably merged, and
-protected PRs without `--force-recreate`. `--recreate-dry-run` builds the same
-plan and reports the same decisions.
+`.exo/agents/<agent>/identity.json`. A non-skipped ordered invocation that still
+reads `running` is reclassified only by an audited stale-invocation recovery:
+the project tmux server must be positively absent (missing socket or refused
+connection, never an inaccessible/permission error), the invocation's recorded
+process must be proven gone or a different process (PID plus `/proc` start ticks
+scoped by boot id), and no independent worker/pane observation may show it
+live. The historical `invocation.json` is preserved; one immutable
+`.exo/tl-loop/invocation-recovery/<agent>-<invocation>.json` record carries the
+actor, evidence, and before/after invocation-byte hashes. Old records with no
+process identity are unprovable, not dead. Repeated recovery keeps the first
+record; the destructive path appends only after every gate passes and the init
+lifecycle lock serializes concurrent attempts. Every other gate still refuses
+with a reason naming what was unprovable: a live or unprovable non-skipped
+invocation, unverified unique commits, dirty worktrees, a missing identity for a
+leaf that is not durably merged, and protected PRs without `--force-recreate`.
+`--recreate-dry-run` builds the same plan and reports the same decisions without
+appending a recovery record.
 The `record-plan-snapshot` stdin command persists plan bytes captured by a
 controller. It holds the plan transition lock, rejects any existing transition
 journal, and repairs a missing digest only for an identical snapshot.

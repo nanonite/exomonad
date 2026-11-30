@@ -53,11 +53,27 @@ an invocation file alone:
   checkpoint and the retained base ref. Its missing
   `.exo/agents/<agent>/identity.json` cannot orphan unpublished work, so it does
   not block cleanup.
+- An ordered controller invocation that still reads `running` is reclassified
+  only by an audited stale-invocation recovery. All three independent proofs
+  must hold: the project's tmux server is positively absent (a missing socket or
+  refused connection, never an inaccessible or permission-denied socket), the
+  invocation's recorded process is proven gone or proven to be a different
+  process (PID plus `/proc` start time scoped by boot id, so PID reuse and a
+  reboot are distinguished), and no independent worker or pane observation
+  shows it live. The historical `invocation.json` is never rewritten: one
+  immutable record is appended under
+  `.exo/tl-loop/invocation-recovery/<agent>-<invocation>.json` with the actor,
+  the evidence, and the before/after invocation-byte hashes. Repeating the
+  recovery keeps the first record, and a concurrent recreate cannot append a
+  second one.
 
-Those are the only two relaxations. Recreate still refuses (or, for a live
-server, stops it first and refuses if it cannot) when:
+An old invocation record with no recorded PID/start time is unprovable, never
+dead, and keeps its gate. Recreate still refuses (or, for a live server, stops
+it first and refuses if it cannot) when:
 
-- an invocation for a slice that is not durably `skipped` is live;
+- an invocation for a slice that is not durably `skipped` is live or cannot be
+  proven stale (including an inaccessible tmux socket or an unreadable
+  `/proc`), and the gate names exactly what was unprovable;
 - a server or controller is still live and cannot be stopped;
 - an ordered branch has unverified or non-zero unique commits, a dirty
   worktree, a mismatched identity, or ownership it cannot prove;
@@ -68,7 +84,9 @@ server, stops it first and refuses if it cannot) when:
 - pending human gates exist and `--allow-pending-gate` was not supplied.
 
 `--recreate-dry-run` builds the same plan and therefore reports the same
-remove/preserve decision for each branch.
+remove/preserve decision, including the stale-invocation reason, for each
+branch. A dry run never appends a recovery record; the destructive path appends
+it only after every other gate has passed.
 
 Recreate archives (`root.invalid-*`) and operator repair snapshots under
 `.exo/tl-loop/repair-backups/<snapshot>/` are diagnostic evidence. The

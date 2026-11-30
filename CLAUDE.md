@@ -165,11 +165,19 @@ This is also the supported way to retire a run whose plan is finished because a
 stage was operator-skipped. Branch cleanup derives from the durable run
 checkpoints, so a `running` invocation record for a durably `skipped` slice is
 stale and does not gate cleanup, and a durably `merged` leaf does not gate on a
-missing `.exo/agents/<agent>/identity.json`. Recreate still refuses a live
-invocation for a non-skipped slice, a live server/controller it cannot stop,
-unverified unique commits, dirty worktrees, a missing identity for a leaf that
-is not durably merged, and protected PRs without `--force-recreate`.
-`--recreate-dry-run` reports the same decisions.
+missing `.exo/agents/<agent>/identity.json`. A non-skipped invocation that still
+reads `running` is reclassified only by an audited stale-invocation recovery:
+the project tmux server must be positively absent, the recorded process must be
+proven gone or a different process (PID plus `/proc` start ticks scoped by boot
+id), and no independent worker/pane evidence may show it live. The historical
+invocation record is preserved and one immutable
+`.exo/tl-loop/invocation-recovery/<agent>-<invocation>.json` record carries the
+evidence and before/after hashes; an old record with no process identity stays
+gated as unprovable. Recreate still refuses a live or unprovable invocation for
+a non-skipped slice, a live server/controller it cannot stop, unverified unique
+commits, dirty worktrees, a missing identity for a leaf that is not durably
+merged, and protected PRs without `--force-recreate`. `--recreate-dry-run`
+reports the same decisions without appending a recovery record.
 
 The controller waits for `.exo/tl-loop/plan.json` when no structured
 `initial_prompt` is configured. A plan document contains a `plan` object with
