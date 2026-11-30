@@ -1,6 +1,6 @@
 use crate::stale_invocation::{
-    append_stale_invocation_recovery, classify_live_invocation, InvocationLiveness, LivenessProbe,
-    StaleInvocationEvidence,
+    append_stale_invocation_recovery, append_stale_invocation_recovery_as,
+    classify_live_invocation, InvocationLiveness, LivenessProbe, StaleInvocationEvidence,
 };
 use crate::{clean, opencode_models, uds_client};
 use anyhow::{anyhow, Context, Result};
@@ -44,6 +44,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info, warn};
+
+mod fresh_cleanup;
+pub(crate) use fresh_cleanup::{run as run_cleanup, CleanupArgs};
 
 const INIT_GIT_READINESS_WAIT: Duration = Duration::from_secs(2);
 
@@ -217,10 +220,42 @@ struct OrderedBranchObservation {
     protected_publications: Vec<u64>,
 }
 
+/// A closed classification of why a branch cleanup is gated.
+///
+/// The human-readable message on [`Gate`] is for display and audit only. Every
+/// decision, including which gate an explicit fresh-cleanup authorization may
+/// override, matches on this kind. `Other` means the reason is unclassified
+/// and is therefore never overridable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateKind {
+    MissingIdentity,
+    HeadDrift,
+    PublicationEvidence,
+    LiveInvocation,
+    WorktreeShape,
+    Dirty,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Gate {
+    kind: GateKind,
+    message: String,
+}
+
+impl Gate {
+    fn new(kind: GateKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OrderedBranchAction {
     Remove,
-    Preserve(String),
+    Preserve(Gate),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,7 +269,14 @@ impl OrderedBranchCleanup {
     fn gate(&self) -> Option<&str> {
         match &self.action {
             OrderedBranchAction::Remove => None,
-            OrderedBranchAction::Preserve(reason) => Some(reason),
+            OrderedBranchAction::Preserve(gate) => Some(&gate.message),
+        }
+    }
+
+    fn gate_kind(&self) -> Option<GateKind> {
+        match &self.action {
+            OrderedBranchAction::Remove => None,
+            OrderedBranchAction::Preserve(gate) => Some(gate.kind),
         }
     }
 
@@ -261,7 +303,7 @@ impl OrderedBranchCleanup {
         };
         let action = match &self.action {
             OrderedBranchAction::Remove => "remove".to_owned(),
-            OrderedBranchAction::Preserve(reason) => format!("preserve [GATE: {reason}]"),
+            OrderedBranchAction::Preserve(gate) => format!("preserve [GATE: {}]", gate.message),
         };
         let invocation = observation
             .invocation_note
@@ -315,7 +357,14 @@ impl LeafBranchCleanup {
     fn gate(&self) -> Option<&str> {
         match &self.action {
             OrderedBranchAction::Remove => None,
-            OrderedBranchAction::Preserve(reason) => Some(reason),
+            OrderedBranchAction::Preserve(gate) => Some(&gate.message),
+        }
+    }
+
+    fn gate_kind(&self) -> Option<GateKind> {
+        match &self.action {
+            OrderedBranchAction::Remove => None,
+            OrderedBranchAction::Preserve(gate) => Some(gate.kind),
         }
     }
 
@@ -341,7 +390,7 @@ impl LeafBranchCleanup {
                 );
                 format!("remove [{preserve_action}, {remote_action}]")
             }
-            OrderedBranchAction::Preserve(reason) => format!("preserve [GATE: {reason}]"),
+            OrderedBranchAction::Preserve(gate) => format!("preserve [GATE: {}]", gate.message),
         };
         format!(
             "  {} -> {} (pr=#{}, head={}, local_head={}, remote={}/{}, remote_head={}, worktree={}, dirty={}, protected={})",
@@ -374,35 +423,44 @@ fn leaf_branch_action(
     project_dir: &Path,
 ) -> OrderedBranchAction {
     if live {
-        return OrderedBranchAction::Preserve("live leaf invocation".to_owned());
+        return OrderedBranchAction::Preserve(Gate::new(
+            GateKind::LiveInvocation,
+            "live leaf invocation",
+        ));
     }
     if protected {
-        return OrderedBranchAction::Preserve("protected publication".to_owned());
+        return OrderedBranchAction::Preserve(Gate::new(
+            GateKind::PublicationEvidence,
+            "protected publication",
+        ));
     }
     if dirty {
-        return OrderedBranchAction::Preserve("dirty leaf worktree".to_owned());
+        return OrderedBranchAction::Preserve(Gate::new(GateKind::Dirty, "dirty leaf worktree"));
     }
     if let Some(path) = worktree {
         if !path.starts_with(project_dir) {
-            return OrderedBranchAction::Preserve(
-                "leaf worktree is outside the project".to_owned(),
-            );
+            return OrderedBranchAction::Preserve(Gate::new(
+                GateKind::WorktreeShape,
+                "leaf worktree is outside the project",
+            ));
         }
     }
     // A same-name branch is never proof of ownership: every present ref must
     // equal the recorded publication head before the branch may be disposed.
     if let Some(head) = local_head {
         if head != head_sha {
-            return OrderedBranchAction::Preserve(
-                "local branch head does not match the recorded publication head".to_owned(),
-            );
+            return OrderedBranchAction::Preserve(Gate::new(
+                GateKind::HeadDrift,
+                "local branch head does not match the recorded publication head",
+            ));
         }
     }
     if let Some(head) = remote_head {
         if head != head_sha {
-            return OrderedBranchAction::Preserve(
-                "remote branch head does not match the recorded publication head".to_owned(),
-            );
+            return OrderedBranchAction::Preserve(Gate::new(
+                GateKind::HeadDrift,
+                "remote branch head does not match the recorded publication head",
+            ));
         }
     }
     OrderedBranchAction::Remove
@@ -494,13 +552,14 @@ fn ordered_branch_action(
         return None;
     }
 
-    let preserve = |reason: &str| OrderedBranchCleanup {
+    let preserve = |kind: GateKind, reason: &str| OrderedBranchCleanup {
         spec: spec.clone(),
         observation: observation.clone(),
-        action: OrderedBranchAction::Preserve(reason.to_owned()),
+        action: OrderedBranchAction::Preserve(Gate::new(kind, reason)),
     };
     if observation.live_invocation && observation.durable_slice != DurableSliceState::Skipped {
         return Some(preserve(
+            GateKind::LiveInvocation,
             observation
                 .invocation_note
                 .as_deref()
@@ -508,10 +567,14 @@ fn ordered_branch_action(
         ));
     }
     if observation.dirty_worktree {
-        return Some(preserve("dirty ordered controller worktree"));
+        return Some(preserve(
+            GateKind::Dirty,
+            "dirty ordered controller worktree",
+        ));
     }
     if observation.identity == OrderedIdentityState::Mismatched {
         return Some(preserve(
+            GateKind::Other,
             "durable identity does not match the same-plan owner",
         ));
     }
@@ -531,20 +594,26 @@ fn ordered_branch_action(
         });
     }
     if observation.agent_dir_exists && observation.identity == OrderedIdentityState::Missing {
-        return Some(preserve("agent metadata exists without a durable identity"));
+        return Some(preserve(
+            GateKind::MissingIdentity,
+            "agent metadata exists without a durable identity",
+        ));
     }
     if observation.worktree_exists && observation.identity == OrderedIdentityState::Missing {
         return Some(preserve(
+            GateKind::MissingIdentity,
             "ordered worktree exists without a durable identity",
         ));
     }
     if observation.worktree_exists && observation.worktree_branch.as_deref() != Some(&spec.branch) {
         return Some(preserve(
+            GateKind::WorktreeShape,
             "ordered worktree is not checked out on its owned branch",
         ));
     }
     if observation.attached_worktree.is_some() && !observation.worktree_exists {
         return Some(preserve(
+            GateKind::WorktreeShape,
             "git still records an ordered worktree whose path is missing",
         ));
     }
@@ -552,11 +621,13 @@ fn ordered_branch_action(
         && observation.attached_worktree.as_deref() != Some(spec.worktree.as_path())
     {
         return Some(preserve(
+            GateKind::WorktreeShape,
             "owned branch is attached to an unexpected worktree",
         ));
     }
     if observation.unique_commits != Some(0) {
         return Some(preserve(
+            GateKind::Other,
             "ordered branch base or unique commits cannot be verified",
         ));
     }
@@ -566,6 +637,7 @@ fn ordered_branch_action(
         .any(|number| !authorized_publications.contains(number))
     {
         return Some(preserve(
+            GateKind::PublicationEvidence,
             "publication evidence is not scheduled for disposal by this plan",
         ));
     }
@@ -900,6 +972,16 @@ async fn inspect_ordered_branch(
     authorized_publications: &[u64],
     probe: &LivenessProbe,
 ) -> Result<Option<OrderedBranchCleanup>> {
+    // A completed fresh-plan cleanup retires the exact branch through its
+    // immutable operation record. The record is trusted only while the backup
+    // ref still proves the preserved head and the branch and worktree are
+    // still gone; anything that reappeared falls back to the normal gates.
+    if !spec.worktree.exists()
+        && fresh_cleanup::cleanup_retirement(project_dir, &spec.branch)?.is_some()
+        && remote_branch_proven_absent(project_dir, &spec.branch)
+    {
+        return Ok(None);
+    }
     let branch_exists = git_branch_exists(project_dir, &spec.branch)?;
     let agent_dir = project_dir.join(".exo/agents").join(&spec.agent_name);
     let worktree_exists = spec.worktree.exists();
@@ -972,8 +1054,10 @@ async fn inspect_ordered_branch(
     let mut cleanup = ordered_branch_action(spec, observation, authorized_publications);
     if let Some(branch) = cleanup.as_mut() {
         if !branch.spec.worktree.starts_with(project_dir) {
-            branch.action =
-                OrderedBranchAction::Preserve("ordered worktree is outside the project".to_owned());
+            branch.action = OrderedBranchAction::Preserve(Gate::new(
+                GateKind::WorktreeShape,
+                "ordered worktree is outside the project",
+            ));
         }
     }
     Ok(cleanup)
@@ -1049,6 +1133,27 @@ fn remote_branch_sha(project_dir: &Path, remote: &str, branch: &str) -> Result<O
         .map(str::to_owned))
 }
 
+fn remote_is_configured(project_dir: &Path, remote: &str) -> bool {
+    std::process::Command::new("git")
+        .args(["config", "--get", &format!("remote.{remote}.url")])
+        .current_dir(project_dir)
+        .output()
+        .map(|output| output.status.success() && !output.stdout.is_empty())
+        .unwrap_or(false)
+}
+
+/// True only when the remote branch is *proven* absent: no such remote is
+/// configured, or the remote answered with no matching ref. Any inspection
+/// failure is "not proven absent", so a fresh-cleanup retirement is never taken
+/// on it. The remote ref itself is never deleted by cleanup.
+fn remote_branch_proven_absent(project_dir: &Path, branch: &str) -> bool {
+    let remote = recreate_remote_name(project_dir);
+    if !remote_is_configured(project_dir, &remote) {
+        return true;
+    }
+    matches!(remote_branch_sha(project_dir, &remote, branch), Ok(None))
+}
+
 fn delete_remote_branch_with_lease(
     project_dir: &Path,
     remote: &str,
@@ -1076,13 +1181,16 @@ fn leaf_identity_mismatch(
     publication: &PublishedHead,
     branch: &str,
     durable_slice: DurableSliceState,
-) -> Option<String> {
+) -> Option<Gate> {
     let Some(agent) = publication
         .author_agent
         .as_deref()
         .filter(|value| !value.trim().is_empty())
     else {
-        return Some("publication is missing a durable author identity".to_owned());
+        return Some(Gate::new(
+            GateKind::Other,
+            "publication is missing a durable author identity",
+        ));
     };
     let path = project_dir
         .join(".exo/agents")
@@ -1094,16 +1202,31 @@ fn leaf_identity_mismatch(
         // the retained base ref, so its missing identity cannot lose
         // unpublished work. Any other missing identity still gates.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return (durable_slice != DurableSliceState::Merged)
-                .then(|| "durable leaf identity is missing".to_owned());
+            return (durable_slice != DurableSliceState::Merged).then(|| {
+                Gate::new(
+                    GateKind::MissingIdentity,
+                    "durable leaf identity is missing",
+                )
+            });
         }
-        Err(_) => return Some("durable leaf identity is unreadable".to_owned()),
+        Err(_) => {
+            return Some(Gate::new(
+                GateKind::Other,
+                "durable leaf identity is unreadable",
+            ))
+        }
     };
     let Ok(value) = serde_json::from_str::<Value>(&contents) else {
-        return Some("durable leaf identity is unreadable".to_owned());
+        return Some(Gate::new(
+            GateKind::Other,
+            "durable leaf identity is unreadable",
+        ));
     };
     if value.get("birth_branch").and_then(Value::as_str) != Some(branch) {
-        return Some("durable leaf identity does not own this branch".to_owned());
+        return Some(Gate::new(
+            GateKind::Other,
+            "durable leaf identity does not own this branch",
+        ));
     }
     // The recorded working directory must be inside this project when present.
     if let Some(worktree) = value.get("working_dir").and_then(Value::as_str) {
@@ -1114,7 +1237,10 @@ fn leaf_identity_mismatch(
             project_dir.join(path)
         };
         if !absolute.starts_with(project_dir) {
-            return Some("durable leaf identity worktree is outside the project".to_owned());
+            return Some(Gate::new(
+                GateKind::WorktreeShape,
+                "durable leaf identity worktree is outside the project",
+            ));
         }
     }
     None
@@ -1128,17 +1254,29 @@ fn forgejo_pr_mismatch(
     pr: &exomonad_core::services::forgejo::ForgejoPullRequest,
     publication: &PublishedHead,
     branch: &str,
-) -> Option<String> {
+) -> Option<Gate> {
     if pr.head_ref.as_str() != branch {
-        return Some("Forgejo PR head branch does not match the recorded publication".to_owned());
+        return Some(Gate::new(
+            GateKind::Other,
+            "Forgejo PR head branch does not match the recorded publication",
+        ));
     }
     if pr.base_ref.as_str() != publication.base_branch {
-        return Some("Forgejo PR base branch does not match the recorded publication".to_owned());
+        return Some(Gate::new(
+            GateKind::Other,
+            "Forgejo PR base branch does not match the recorded publication",
+        ));
     }
     match pr.head_sha.as_deref() {
         Some(sha) if sha == publication.head_sha => None,
-        Some(_) => Some("Forgejo PR head does not match the recorded publication".to_owned()),
-        None => Some("Forgejo PR head is unavailable; ownership cannot be verified".to_owned()),
+        Some(_) => Some(Gate::new(
+            GateKind::HeadDrift,
+            "Forgejo PR head does not match the recorded publication",
+        )),
+        None => Some(Gate::new(
+            GateKind::Other,
+            "Forgejo PR head is unavailable; ownership cannot be verified",
+        )),
     }
 }
 
@@ -1147,7 +1285,7 @@ async fn leaf_forgejo_mismatch(
     repo: &RepoInfo,
     publication: &PublishedHead,
     branch: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<Gate>> {
     let pr = client
         .get_pull_request(
             &repo.owner,
@@ -1182,6 +1320,18 @@ async fn leaf_branch_cleanups(
         let remote_head = remote_branch_sha(project_dir, &remote, branch)?;
         let identity_present =
             leaf_identity_dir(project_dir, publication).is_some_and(|dir| dir.is_dir());
+        // A completed fresh-plan cleanup retires the exact branch through its
+        // immutable operation record, but only while every ref and the
+        // worktree are still gone and the backup ref still proves the head.
+        // The remote ref is deliberately never retired: fresh cleanup does not
+        // touch remotes.
+        if local_head.is_none()
+            && worktree.is_none()
+            && remote_head.is_none()
+            && fresh_cleanup::cleanup_retirement(project_dir, branch)?.is_some()
+        {
+            continue;
+        }
         if local_head.is_none() && worktree.is_none() && remote_head.is_none() && !identity_present
         {
             continue;
@@ -1205,10 +1355,10 @@ async fn leaf_branch_cleanups(
         let mut preserve_reason =
             leaf_identity_mismatch(project_dir, publication, branch, durable_slice);
         if preserve_reason.is_none() && worktree_unverifiable {
-            preserve_reason = Some(
-                "leaf worktree is not registered with git; dirty state cannot be verified"
-                    .to_owned(),
-            );
+            preserve_reason = Some(Gate::new(
+                GateKind::WorktreeShape,
+                "leaf worktree is not registered with git; dirty state cannot be verified",
+            ));
         }
         if preserve_reason.is_none() {
             if let Some((client, repo)) = forgejo {
@@ -1216,7 +1366,7 @@ async fn leaf_branch_cleanups(
             }
         }
         let action = match preserve_reason {
-            Some(reason) => OrderedBranchAction::Preserve(reason),
+            Some(gate) => OrderedBranchAction::Preserve(gate),
             None => leaf_branch_action(
                 &publication.head_sha,
                 local_head.as_deref(),
@@ -2171,6 +2321,16 @@ async fn build_recreate_plan_with_probe(
     let mut prs_to_remove = Vec::new();
     let mut protected = Vec::new();
     for publication in &registry {
+        // A completed fresh-plan cleanup retires the exact publication by
+        // journal. Recreate must not close, protect, or remove that record
+        // again; the branch and its backup ref already account for it. The
+        // remote ref is deliberately never retired: cleanup does not touch
+        // remotes, so a surviving remote ref falls back to the normal gates.
+        if fresh_cleanup::cleanup_retirement(project_dir, &publication.head_branch)?.is_some()
+            && remote_branch_proven_absent(project_dir, &publication.head_branch)
+        {
+            continue;
+        }
         let number = publication.pr_number;
         prs_to_remove.push(number);
         let Some(client) = client.as_ref() else {
@@ -2513,13 +2673,21 @@ async fn destroy_recreate_resources(
                 &branch.branch,
                 durable_leaf_slice_state(project_dir, publication),
             ) {
-                anyhow::bail!("leaf branch cleanup gate for {}: {reason}", branch.branch);
+                anyhow::bail!(
+                    "leaf branch cleanup gate for {}: {}",
+                    branch.branch,
+                    reason.message
+                );
             }
             if let Some((client, repo)) = client.as_deref().zip(repo.as_ref()) {
                 if let Some(reason) =
                     leaf_forgejo_mismatch(client, repo, publication, &branch.branch).await?
                 {
-                    anyhow::bail!("leaf branch cleanup gate for {}: {reason}", branch.branch);
+                    anyhow::bail!(
+                        "leaf branch cleanup gate for {}: {}",
+                        branch.branch,
+                        reason.message
+                    );
                 }
             }
         }
@@ -15750,7 +15918,7 @@ mod tests {
                 "TL",
                 dir.path(),
                 "/bin/sh",
-                "sleep 3; exit 0",
+                "sleep 300",
                 &[("EXOMONAD_CONTROLLER_EPOCH", epoch)],
             )
             .await
@@ -15758,6 +15926,21 @@ mod tests {
         ipc.set_window_remain_on_exit(&created.window_id, true)
             .await
             .unwrap();
+        // The pane's environment is only visible after tmux has spawned the
+        // process. Under parallel load that can lag window creation, so wait
+        // for the exact epoch to appear instead of racing the scan.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while locate_controller_target_by_epoch(&ipc, epoch)
+            .await
+            .unwrap()
+            .is_none()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "controller pane never exposed its startup epoch"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
 
         assert_eq!(
             reconcile_interrupted_controller_startup(&ipc, dir.path())

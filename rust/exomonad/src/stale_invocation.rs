@@ -206,7 +206,7 @@ pub(crate) enum InvocationLiveness {
 }
 
 /// Everything the plan and the audit record need to describe one recovery.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StaleInvocationEvidence {
     pub agent_name: String,
     pub invocation_id: String,
@@ -423,6 +423,22 @@ pub(crate) async fn append_stale_invocation_recovery(
     project_dir: &Path,
     evidence: &StaleInvocationEvidence,
 ) -> Result<RecoveryAppend> {
+    append_stale_invocation_recovery_as(
+        project_dir,
+        evidence,
+        &format!("exomonad init --recreate (pid {})", std::process::id()),
+    )
+    .await
+}
+
+/// Append one immutable recovery record with an explicit audit actor. The
+/// caller owns the operation that justified the recovery, so the record names
+/// it instead of pretending every recovery came from recreate.
+pub(crate) async fn append_stale_invocation_recovery_as(
+    project_dir: &Path,
+    evidence: &StaleInvocationEvidence,
+    actor: &str,
+) -> Result<RecoveryAppend> {
     use std::io::Write as _;
 
     let agent_dir = project_dir.join(".exo/agents").join(&evidence.agent_name);
@@ -456,7 +472,7 @@ pub(crate) async fn append_stale_invocation_recovery(
     let record = StaleInvocationRecoveryRecord {
         schema_version: 1,
         recorded_at: unix_timestamp(),
-        actor: format!("exomonad init --recreate (pid {})", std::process::id()),
+        actor: actor.to_owned(),
         action: "reclassified_stale_invocation".to_owned(),
         agent: evidence.agent_name.clone(),
         invocation_id: evidence.invocation_id.clone(),

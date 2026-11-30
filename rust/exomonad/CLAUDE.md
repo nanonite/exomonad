@@ -27,6 +27,7 @@ exomonad serve                    # UDS MCP server (multi-agent, hot reload)
 exomonad recompile [--role ROLE]  # Build WASM from Haskell source
 exomonad new                      # Initialize new project (.exo/config.toml, WASM, rules)
 exomonad init [--session NAME]    # Initialize tmux session (Server window + TL window)
+exomonad cleanup inventory|apply  # Inventory/apply audited fresh-plan branch cleanup
 exomonad revert [--kill-session]  # Remove files/worktrees created by init
 exomonad reload                   # Clear WASM plugin cache (hot reload)
 exomonad shutdown                 # Gracefully shut down the running server
@@ -98,6 +99,60 @@ invocation, unverified unique commits, dirty worktrees, a missing identity for a
 leaf that is not durably merged, and protected PRs without `--force-recreate`.
 `--recreate-dry-run` builds the same plan and reports the same decisions without
 appending a recovery record.
+
+#### Audited fresh-plan cleanup
+
+`exomonad cleanup` is the supported, narrower alternative to
+`--force-recreate` when recreate still refuses on stale branch evidence:
+a leaf with no durable identity, a closed or merged PR whose recorded head
+differs from the actual branch head, or a positive-stage invocation that still
+reads `running`.
+
+```bash
+exomonad cleanup inventory --out .exo/tl-loop/fresh-cleanup-inventory.json
+exomonad cleanup apply \
+  --inventory .exo/tl-loop/fresh-cleanup-inventory.json \
+  --inventory-fingerprint <fingerprint> \
+  --target leaf:main.leaf \
+  --reason "operator: retire the #811 residue"
+```
+
+Inventory is read-only and derives candidates and gates from the same
+`build_recreate_plan` observation code recreate uses. Each target has a stable
+id (`ordered:<branch>`, `leaf:<branch>`, `worktree:<path>`, `branch:<ref>`),
+its blocking reasons, and an evidence hash; the inventory has one fingerprint.
+Unowned worktrees and branches are listed but never cleanable. Apply
+re-inventories under the init lifecycle lock and refuses, changing nothing, if
+the fingerprint or any named target's evidence hash changed, if a target is
+unknown, or if a target is not cleanable; it never touches an unnamed target.
+For each named target it archives the invocation, identity, publication, and
+PR observation records under `.exo/tl-loop/fresh-cleanup/<operation>/`, writes
+`refs/exo-cleanup/<operation>/<branch>` at the actual head, journals before and
+after hashes, and only then removes the worktree and local branch ref. It never
+deletes a remote branch, rewrites history, removes an identity/publication
+record, or creates an identity. A completed operation retires the exact branch
+through the journal; recreate ignores it only while the backup ref proves the
+preserved head, the operation archive directory exists, and the worktree, local
+branch, and remote ref are all gone. Any missing proof falls back to the normal
+gates. Whether an explicit authorization may override a gate is decided by a
+closed gate kind (`MissingIdentity`, `HeadDrift`, `PublicationEvidence`,
+`LiveInvocation`, `WorktreeShape`, `Dirty`, `Other`), never by the
+human-readable gate text, which is display and audit evidence only; `Other` is
+never overridable.
+
+It refuses a live or unprovable invocation (only #1608's positive proof is
+stale), a live or unknown worker/pane, a live project server socket, a dirty
+worktree, an open or protected PR, an inaccessible Forgejo/PR lookup when the
+target needs PR state, and `main`/the default branch. A closed or merged drifted PR is accepted only with
+exact-target authorization; the operation record carries both heads and the
+backup ref preserves the actual head. A missing identity is accepted only with
+exact-target authorization, and the record states `no durable identity`.
+Repeating the same authorization resumes an interrupted operation without
+double-archiving or double-removing; a different authorization against a
+half-done operation refuses, and the lifecycle lock excludes concurrent apply.
+The compiled actual-init acceptance for a fresh run with no replay and no
+duplicate effects is tracked separately as #1610; the committed tests are
+plan/function level.
 The `record-plan-snapshot` stdin command persists plan bytes captured by a
 controller. It holds the plan transition lock, rejects any existing transition
 journal, and repairs a missing digest only for an identical snapshot.

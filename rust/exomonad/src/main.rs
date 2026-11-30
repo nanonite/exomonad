@@ -82,6 +82,11 @@ enum Commands {
     /// Inspect or safely clean stale managed-agent resources through the server.
     Clean(clean::CleanArgs),
 
+    /// Inventory and explicitly apply audited fresh-plan cleanup of obsolete
+    /// branch evidence. Inventory is read-only; apply requires exact target
+    /// ids, the current inventory fingerprint, and a reason.
+    Cleanup(init::CleanupArgs),
+
     /// Inspect or explicitly recover a native Git index lock without a server.
     GitLock(git_lock::GitLockArgs),
 
@@ -622,6 +627,10 @@ async fn main() -> Result<()> {
 
         Commands::Plan(args) => {
             return plan::run(args).await;
+        }
+
+        Commands::Cleanup(args) => {
+            return init::run_cleanup(args).await;
         }
 
         Commands::CodexPruneTrust(args) => {

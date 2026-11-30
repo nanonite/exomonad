@@ -88,6 +88,72 @@ remove/preserve decision, including the stale-invocation reason, for each
 branch. A dry run never appends a recovery record; the destructive path appends
 it only after every other gate has passed.
 
+**Audited fresh-plan cleanup of obsolete branch evidence.** When `--recreate`
+still refuses because a branch carries stale evidence — a leaf whose
+`.exo/agents/<agent>/identity.json` is missing, a closed or merged PR whose
+recorded head differs from the actual branch head, or a positive-stage
+invocation that still reads `running` — use the supported two-phase cleanup.
+It is narrower than `--force-recreate`: it names exact targets and never
+fabricates ownership.
+
+```bash
+# Read-only: writes nothing except the optional --out file.
+exomonad cleanup inventory --out .exo/tl-loop/fresh-cleanup-inventory.json
+
+# Explicit compare-and-set authorization of exact target ids.
+exomonad cleanup apply \
+  --inventory .exo/tl-loop/fresh-cleanup-inventory.json \
+  --inventory-fingerprint <fingerprint> \
+  --target leaf:main.leaf \
+  --reason "operator: retire the #811 residue"
+```
+
+The inventory derives its candidate list and gates from the same
+`build_recreate_plan` observation code recreate uses. It records every actual
+worktree, local branch ref and head, recorded run-checkpoint status,
+publication/PR record with recorded and actual head, the #1608 invocation
+classification, and identity presence. Each candidate has a stable id
+(`ordered:<branch>`, `leaf:<branch>`, `worktree:<path>`, `branch:<ref>`), its
+blocking reasons, and an evidence hash; the whole inventory has one
+fingerprint. Worktrees and branches that no recorded run or publication owns are
+listed but never cleanable.
+
+`apply` re-inventories under the init lifecycle lock. It refuses, changing
+nothing, when the inventory fingerprint or any named target's evidence hash
+changed, when a target is unknown, or when any target is not cleanable. It
+never acts on an unnamed target. For each named target it copies the
+invocation, identity, publication, and PR observation records into an immutable
+operation directory under `.exo/tl-loop/fresh-cleanup/<operation>/`, writes
+`refs/exo-cleanup/<operation>/<branch>` at the actual head so unique commits
+remain recoverable, journals before/after hashes, and only then removes the
+worktree and local branch ref. It never deletes a remote branch, rewrites an
+invocation or identity record, or creates an identity. A completed operation
+retires the exact branch through that journal; recreate ignores the retired
+branch only while the backup ref still proves the preserved head, the operation
+archive directory still exists, and the worktree, local branch, and remote ref
+are all gone. Any missing proof falls back to the normal gates.
+Whether an explicit authorization may override a gate is decided by a closed
+gate kind (missing identity, head drift, publication evidence, live invocation,
+worktree shape, dirty, or unclassified), never by the human-readable gate text,
+which is display and audit evidence only. An unclassified gate is never
+overridable.
+
+The command still refuses a live or unprovable invocation (only the #1608
+positive proof makes it stale), a live or unknown worker/pane, a live project
+server socket, a dirty worktree, an open PR, a protected PR, an inaccessible
+Forgejo/PR lookup for a target that needs PR state, and `main`/the default
+branch. A closed or merged
+PR with a drifted head is accepted only when the exact target is authorized;
+the operation record then carries both the recorded and actual heads and the
+backup ref preserves the actual head. A missing identity is accepted only when
+the exact target is named, and the operation record states `no durable identity`.
+Rerunning the same authorization resumes an interrupted operation without
+double-archiving or double-removing; a different authorization against a
+half-done operation refuses, and the lifecycle lock excludes concurrent apply.
+The compiled disposable actual-init acceptance that proves a fresh run with no
+replay and no duplicate effects is tracked separately (#1610); the tests here
+are plan/function level.
+
 Recreate archives (`root.invalid-*`) and operator repair snapshots under
 `.exo/tl-loop/repair-backups/<snapshot>/` are diagnostic evidence. The
 worktree-claim scan ignores both trees, so a copied checkpoint that still reads

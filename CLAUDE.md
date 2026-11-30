@@ -179,6 +179,43 @@ commits, dirty worktrees, a missing identity for a leaf that is not durably
 merged, and protected PRs without `--force-recreate`. `--recreate-dry-run`
 reports the same decisions without appending a recovery record.
 
+When recreate still refuses on stale branch evidence — a leaf with no durable
+identity, a closed or merged PR whose recorded head differs from the actual
+branch head, or a positive-stage invocation still recorded `running` — use the
+audited two-phase cleanup instead of hand-editing state or widening
+`--force-recreate`:
+
+```bash
+exomonad cleanup inventory --out .exo/tl-loop/fresh-cleanup-inventory.json
+exomonad cleanup apply --inventory .exo/tl-loop/fresh-cleanup-inventory.json \
+  --inventory-fingerprint <fingerprint> --target leaf:main.leaf \
+  --reason "operator: retire the obsolete residue"
+```
+
+Inventory is read-only and reuses the recreate observation and gate code; each
+target has a stable id, blocking reasons, and an evidence hash, and the
+inventory has one fingerprint. Apply re-inventories under the init lifecycle
+lock, refuses if the fingerprint or any named target's evidence hash changed,
+refuses unknown or uncleanable targets, and never acts on an unnamed target.
+For each named target it archives the invocation, identity, publication, and PR
+observation records, writes `refs/exo-cleanup/<operation>/<branch>` at the
+actual head, journals before/after hashes, and only then removes the worktree
+and local branch ref. Remotes, history, identities, and publication records are
+never rewritten; a completed operation retires the exact branch through the
+journal only while the backup ref proves the preserved head, the operation
+archive directory exists, and the worktree, local branch, and remote ref are all
+gone. Whether explicit authorization may override a gate is decided by a closed
+gate kind, not by the gate's display text; an unclassified gate is never
+overridable. It still refuses a live or unprovable invocation (only #1608's positive
+proof is stale), a live or unknown worker/pane, a live project server socket, a
+dirty worktree, an open or protected PR, an inaccessible Forgejo/PR lookup when
+PR state is needed, and `main`/the default branch. A closed or merged drifted PR needs exact-target
+authorization and records both heads; a missing identity needs exact-target
+authorization and records `no durable identity`. Repeat resumes idempotently,
+a different authorization against a half-done operation refuses, and concurrent
+apply is excluded by the lock. The compiled actual-init acceptance for a fresh
+run with no replay and no duplicate effects is tracked separately as #1610.
+
 The controller waits for `.exo/tl-loop/plan.json` when no structured
 `initial_prompt` is configured. A plan document contains a `plan` object with
 `workers`, `leaves`, and/or `sub_tls`; legacy natural-language TL prompts are
