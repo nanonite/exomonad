@@ -296,7 +296,12 @@ The Teams bridge lock publishes complete metadata through a temporary file and
 an atomic hard-link claim. Lock acquisition reclaims only temporary artifacts
 whose recorded owner PID is dead; artifacts belonging to live PIDs are retained.
 Successful claims are logged at debug level, while stale-lock breaks are logged
-at warn level with the recorded owner PID.
+at warn level with the recorded owner PID. `FileLock::acquire` uses the
+`DEFAULT_ACQUIRE_WAIT` contention bound; callers with a different budget use
+`acquire_within(path, ttl, wait)`. The `ttl` argument is the stale-reclaim
+horizon, never the wait, and a timeout names the current holder and the wait it
+used. `init` holds `.exo/tl-loop/init-reconcile.lock` for its whole reconcile
+sequence and therefore asks for a one-hour wait matching the one-hour TTL.
 
 Process-group lock fixtures establish the supervised helper before the recorded
 lock is opened: `git_lock_recovery_tests` spawns the helper first and only then

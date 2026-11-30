@@ -960,6 +960,7 @@ check-e2e-init-recovery:
     bash -n tests/e2e/init-recovery/stored-proof-acceptance.sh
     bash -n tests/e2e/init-recovery/stored-proof-literal-acceptance.sh
     bash -n tests/e2e/init-recovery/dispatch-collision-acceptance.sh
+    bash tests/e2e/init-recovery/check-init-process-group-kill.sh
     {{py}} -m py_compile tests/e2e/init-recovery/check_role_config_preflight.py tests/e2e/init-recovery/seed-stored-proof.py tests/e2e/init-recovery/check-stored-proof-negatives.py tests/e2e/init-recovery/check-dispatch-negatives.py tests/e2e/init-recovery/drive-refused-dispatch.py tests/e2e/init-recovery/rehash-dispatch-artifacts.py
     bash -n tests/e2e/init-recovery/tl-window-state.sh
     bash -n tests/e2e/init-recovery/test-tl-window-state.sh

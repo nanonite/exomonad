@@ -23,14 +23,33 @@ pub struct FileLock {
     released: bool,
 }
 
+/// Default bounded contention wait for [`FileLock::acquire`].
+///
+/// This is a *wait* bound, not a stale-lock TTL. Callers that need a different
+/// contention budget use [`FileLock::acquire_within`].
+pub const DEFAULT_ACQUIRE_WAIT: Duration = Duration::from_secs(5);
+
 impl FileLock {
     /// Acquire a file lock for the given path.
     ///
-    /// Lock file is created at `{path}.lock`. Retries with jitter on contention,
-    /// times out after ~5 seconds.
+    /// Lock file is created at `{path}.lock`. Retries with jitter on contention
+    /// and gives up after [`DEFAULT_ACQUIRE_WAIT`], naming the current holder in
+    /// the error. `ttl` is the stale-reclaim horizon recorded in the lock
+    /// metadata; it does not bound this caller's wait.
     pub fn acquire(path: &Path, ttl: Duration) -> io::Result<Self> {
+        Self::acquire_within(path, ttl, DEFAULT_ACQUIRE_WAIT)
+    }
+
+    /// Acquire a file lock, waiting at most `wait` for a live holder.
+    ///
+    /// `ttl` is the stale-reclaim horizon recorded in the lock metadata, so a
+    /// lock whose mtime is older than `ttl` or whose recorded owner PID is dead
+    /// is broken and retried. `wait` is the caller's contention bound: when a
+    /// live owner still holds the lock after that bound, acquisition fails with
+    /// [`io::ErrorKind::TimedOut`] and the error names the holder where its
+    /// metadata is readable.
+    pub fn acquire_within(path: &Path, ttl: Duration, wait: Duration) -> io::Result<Self> {
         let lock_path = lock_path_for(path);
-        let timeout = Duration::from_secs(5);
         let start = Instant::now();
         let mut attempt = 0u32;
 
@@ -51,13 +70,14 @@ impl FileLock {
                         continue;
                     }
 
-                    if start.elapsed() >= timeout {
+                    if start.elapsed() >= wait {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             format!(
-                                "Failed to acquire lock {} after {:?}",
+                                "Failed to acquire lock {} after {:?}: {}",
                                 lock_path.display(),
-                                timeout
+                                wait,
+                                describe_lock_holder(&lock_path)
                             ),
                         ));
                     }
@@ -245,6 +265,34 @@ fn try_break_stale(lock_path: &Path, ttl: Duration) -> io::Result<bool> {
         }
     } else {
         Ok(false)
+    }
+}
+
+/// Describe the process that currently owns `lock_path`, for a timeout error.
+///
+/// A contention failure is only actionable when it says who holds the lock, so
+/// the acquirer reports the recorded owner PID, whether it is alive, and when it
+/// took the lock. Unreadable metadata is described rather than guessed.
+fn describe_lock_holder(lock_path: &Path) -> String {
+    match fs::read_to_string(lock_path) {
+        Ok(content) => match serde_json::from_str::<LockMetadata>(&content) {
+            Ok(metadata) => {
+                let status = if is_pid_alive(metadata.pid) {
+                    "live"
+                } else {
+                    "dead"
+                };
+                format!(
+                    "held by {status} pid {} since {}",
+                    metadata.pid, metadata.created_at
+                )
+            }
+            Err(_) => "holder metadata is unreadable".to_string(),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            "lock disappeared while waiting".to_string()
+        }
+        Err(error) => format!("holder metadata is unreadable: {error}"),
     }
 }
 
@@ -504,6 +552,57 @@ mod tests {
         let dir = tempdir().unwrap();
         // Should succeed on a valid directory
         assert!(fsync_dir(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn file_lock_timeout_names_the_live_holder() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("data.json");
+        fs::write(&target, "[]").unwrap();
+        let _held = FileLock::acquire(&target, Duration::from_secs(3600)).unwrap();
+
+        let error = match FileLock::acquire(&target, Duration::from_secs(3600)) {
+            Ok(_) => panic!("a live holder must not be acquired over"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("live pid {}", std::process::id())),
+            "a held lock must name the live owner, got: {message}"
+        );
+    }
+
+    #[test]
+    fn file_lock_explicit_wait_is_the_reported_bound() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("data.json");
+        fs::write(&target, "[]").unwrap();
+        let _held = FileLock::acquire(&target, Duration::from_secs(3600)).unwrap();
+
+        let started = Instant::now();
+        let error = match FileLock::acquire_within(
+            &target,
+            Duration::from_secs(3600),
+            Duration::from_millis(150),
+        ) {
+            Ok(_) => panic!("a live holder must not be acquired over"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "an explicit 150ms wait must not fall back to the old 5s bound"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("after 150ms"),
+            "the failure must report the caller's wait bound, got: {message}"
+        );
+        assert!(
+            message.contains(&format!("live pid {}", std::process::id())),
+            "the failure must name the live holder, got: {message}"
+        );
     }
 
     #[test]

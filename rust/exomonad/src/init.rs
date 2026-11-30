@@ -3056,6 +3056,21 @@ const PLAN_TRANSITION_PHASE_PREPARED: &str = "prepared";
 const PLAN_TRANSITION_PHASE_ARCHIVED: &str = "archived";
 const PLAN_TRANSITION_PHASE_ROLLED_BACK: &str = "rolled_back";
 
+/// Stale-reclaim horizon recorded in the init lifecycle lock metadata.
+///
+/// This is not the contention wait. A lock older than this TTL, or one whose
+/// recorded owner PID is dead, is reclaimed as stale.
+const INIT_LIFECYCLE_LOCK_TTL: Duration = Duration::from_secs(3600);
+
+/// Contention wait for the init lifecycle lock.
+///
+/// A live `exomonad init` holds this lock for the whole inspect-decide-create
+/// sequence, so a concurrent init must wait for that owner instead of failing
+/// after an unrelated fixed bound. This is deliberately the same hour as the
+/// stale TTL: within that horizon the owner is presumed live, and beyond it
+/// `FileLock` reclaims the lock as stale.
+const INIT_LIFECYCLE_LOCK_WAIT: Duration = Duration::from_secs(3600);
+
 pub(crate) fn acquire_init_lifecycle_lock(
     project_dir: &Path,
 ) -> Result<claude_teams_bridge::file_lock::FileLock> {
@@ -3068,8 +3083,12 @@ pub(crate) fn acquire_init_lifecycle_lock(
             )
         })?;
     }
-    claude_teams_bridge::file_lock::FileLock::acquire(&lock_target, Duration::from_secs(3600))
-        .context("failed to acquire project init lifecycle lock")
+    claude_teams_bridge::file_lock::FileLock::acquire_within(
+        &lock_target,
+        INIT_LIFECYCLE_LOCK_TTL,
+        INIT_LIFECYCLE_LOCK_WAIT,
+    )
+    .context("failed to acquire project init lifecycle lock")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14482,6 +14501,42 @@ mod tests {
         assert!(lock_path.exists(), "second init should now hold the lock");
         drop(second_lock);
         assert!(!lock_path.exists(), "lock should be released on drop");
+    }
+
+    #[tokio::test]
+    async fn init_reconcile_lifecycle_lock_waits_past_the_old_fixed_bound_for_a_live_holder() {
+        // #1607: `acquire_init_lifecycle_lock` passes a one-hour TTL, but the
+        // bridge used to hardcode a 5s contention wait and then report "after
+        // 5s". A live holder (another init, or an init the caller believed it
+        // had stopped) therefore produced a failure the caller never asked for.
+        // The caller's stated bound must be honoured: keep waiting while the
+        // holder is alive, and acquire as soon as it releases.
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().to_path_buf();
+        let holder = acquire_init_lifecycle_lock_async(&project_dir)
+            .await
+            .expect("first init should acquire the lifecycle lock");
+
+        let (finished_tx, mut finished_rx) = tokio::sync::oneshot::channel();
+        let contender_dir = project_dir.clone();
+        let contender = tokio::spawn(async move {
+            let result = acquire_init_lifecycle_lock_async(&contender_dir).await;
+            let _ = finished_tx.send(result.is_ok());
+        });
+
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(
+            finished_rx.try_recv().is_err(),
+            "a live init holder must keep a second init waiting, not fail it after the old 5s bound"
+        );
+
+        drop(holder);
+        let finished = tokio::time::timeout(Duration::from_secs(30), finished_rx)
+            .await
+            .expect("the contender should acquire as soon as the holder releases")
+            .expect("the contender task should report its result");
+        assert!(finished, "the contender must acquire the released lock");
+        contender.await.unwrap();
     }
 
     #[tokio::test]

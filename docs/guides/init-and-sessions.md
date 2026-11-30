@@ -100,6 +100,25 @@ happens only after the controller startup commits, and a remaining archive
 failure leaves the pending target and startup fence intact so the next
 `init --continue` resumes the exact controller pane and archives once.
 
+**Init lifecycle lock.** `.exo/tl-loop/init-reconcile.lock` serializes
+concurrent `exomonad init` invocations for one project, so two of them cannot
+race between inspecting session health and creating repair windows. The lock is
+a published metadata file (`pid`, `created_at`, `ttl_seconds`), not an open file
+descriptor: no child inherits it, and the recorded PID is the process that must
+stop for the lock to go away. Acquisition reclaims a stale lock only when its
+mtime is older than the TTL or its recorded owner PID is dead, and otherwise
+waits.
+
+The TTL and the contention wait are separate values. `init` records a one-hour
+stale TTL and also asks for a one-hour wait, so a live concurrent init is
+awaited instead of failing after an unrelated fixed bound. A timeout reports
+the wait it used and names the holder (`held by live pid <pid> since
+<timestamp>`), and the recorded PID is the first place to look when an
+interrupted run seems to hold the lock: kill the whole init process group, not
+just a wrapper shell in front of it. The `acquire`/`acquire_within` split in
+`claude-teams-bridge::file_lock` keeps callers that only need the default
+bounded wait from mistaking the TTL for that wait.
+
 Optional local Forgejo CI stack:
 ```bash
 cd forgejo

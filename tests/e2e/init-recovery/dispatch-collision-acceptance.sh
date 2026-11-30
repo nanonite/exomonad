@@ -71,7 +71,9 @@ cleanup() {
     local status=$?
     set +e
     if [[ -n "$INIT_PID" ]] && kill -0 "$INIT_PID" 2>/dev/null; then
-        kill "$INIT_PID" 2>/dev/null
+        # `init` runs in its own process group (see run_init_at_boundary), so a
+        # wrapper-only kill would leave the real init running.
+        kill -9 -- "-$INIT_PID" 2>/dev/null || kill -9 "$INIT_PID" 2>/dev/null
     fi
     if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" 2>/dev/null; then
         kill "$SERVER_PID" 2>/dev/null
@@ -699,6 +701,15 @@ run_init_at_boundary() {
     local boundary="$1"
     local log="$2"
     local status=0
+    # Job control puts the background job in its own process group. The
+    # subshell below is not `exec`-ed into `exomonad init` (it changes directory
+    # and applies the harness environment first), so `$!` names the wrapper,
+    # and the real init is its child. Killing only the wrapper orphans that
+    # child, which keeps holding `.exo/tl-loop/init-reconcile.lock` into the
+    # post-restart `init --continue` (#1607). The boundary kills the launch's
+    # process group (`-$INIT_PID`) instead, and asserts it is empty before
+    # restarting.
+    set -m
     (
         cd "$REPO"
         run_env EXOMONAD_E2E_INTERRUPT_AT="$boundary" \
@@ -708,6 +719,7 @@ run_init_at_boundary() {
             "$EXOMONAD_BIN" init --continue --session "$SESSION" "${ROLE_FLAGS[@]}"
     ) > "$log" 2>&1 &
     INIT_PID=$!
+    set +m
     wait_for_interrupt_marker "$boundary"
     assert_interrupt_marker "$boundary"
     if [[ "$boundary" == "adoption_before_response" ]]; then
@@ -742,14 +754,25 @@ run_init_at_boundary() {
         kill -9 "$shutdown_pid" 2>/dev/null || true
     fi
     wait "$shutdown_pid" 2>/dev/null || true
-    # Stop the init wrapper before the host: a live init may otherwise start a
-    # replacement server while the boundary host is being killed.
+    # Stop the init process group before the host: a live init may otherwise
+    # start a replacement server while the boundary host is being killed.
     if kill -0 "$INIT_PID" 2>/dev/null; then
-        kill -9 "$INIT_PID" 2>/dev/null || true
+        kill -9 -- "-$INIT_PID" 2>/dev/null || kill -9 "$INIT_PID" 2>/dev/null || true
         status=124
     fi
+    local init_pgid="$INIT_PID"
     wait "$INIT_PID" 2>/dev/null || true
     INIT_PID=""
+    # The lock holder is the real init process, not the wrapper bash. Prove the
+    # whole group is gone so a surviving init cannot keep
+    # `.exo/tl-loop/init-reconcile.lock` through the restart.
+    for _ in $(seq 1 200); do
+        pgrep -g "$init_pgid" >/dev/null 2>&1 || break
+        sleep 0.05
+    done
+    if pgrep -g "$init_pgid" >/dev/null 2>&1; then
+        fail "the $boundary interruption left init process group $init_pgid alive: $(pgrep -ag "$init_pgid" | tr '\n' ' ')"
+    fi
     if [[ -n "$host_pid" ]]; then
         kill -9 "$host_pid" 2>/dev/null || true
     fi
@@ -1271,11 +1294,15 @@ else
 fi
 say "running init --continue with identical explicit role flags"
 
+# Same process-group isolation as the boundary launch: a later failure must stop
+# the real init, not only the subshell wrapping it.
+set -m
 (
     cd "$REPO"
     run_env "$EXOMONAD_BIN" init --continue --session "$SESSION" "${ROLE_FLAGS[@]}"
 ) > "$WORK/init-stored-proof.log" 2>&1 &
 INIT_PID=$!
+set +m
 if [[ "$INTERRUPT_BOUNDARY" == "launch_before_adoption" || "$INTERRUPT_BOUNDARY" == "adoption_before_response" ]]; then
     # The successor was already launched before the interruption. The restart
     # must adopt that exact invocation, not produce another
