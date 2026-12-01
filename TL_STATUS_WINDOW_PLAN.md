@@ -23,7 +23,7 @@ The root cause is a chain of four things, none individually obviously wrong:
 ## Root cause, confirmed 2026-08-14
 
 The above explains a *missing plan*. Against a real migrated project
-(`/home/goya/beast-workspace/workspace`) whose four config files are all
+(`<beast-workspace>`) whose four config files are all
 present and valid, the controller still never creates `run.json`. Reproduced:
 
 ```
