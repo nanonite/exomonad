@@ -20,7 +20,7 @@ successResponse =
   PA.RepositoryIdentityResponse
     { PA.repositoryIdentityResponseSuccess = True,
       PA.repositoryIdentityResponseError = "",
-      PA.repositoryIdentityResponseRemoteUrl = TL.pack "https://forge.example.com/goya/beast.git"
+      PA.repositoryIdentityResponseRemoteUrl = TL.pack "https://forge.example.com/testuser/beast.git"
     }
 
 errorResponse :: PA.RepositoryIdentityResponse
@@ -52,7 +52,7 @@ repositoryIdentityTests =
             assertEqual "success" (Just (Aeson.toJSON True)) (field "success" fields)
             assertEqual
               "remote_url"
-              (Just (Aeson.toJSON ("https://forge.example.com/goya/beast.git" :: String)))
+              (Just (Aeson.toJSON ("https://forge.example.com/testuser/beast.git" :: String)))
               (field "remote_url" fields)
             assertEqual "identity has no owner field" Nothing (field "owner" fields)
             assertEqual "identity has no branch field" Nothing (field "base_branch" fields)

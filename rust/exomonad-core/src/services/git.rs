@@ -501,14 +501,14 @@ mod tests {
             "remote",
             "add",
             "forgejo",
-            "http://localhost:3000/goya/repo.git",
+            "http://localhost:3000/testuser/repo.git",
         ]);
         run(&["config", "--local", "exomonad.remote", "forgejo"]);
 
         let service = GitService::new(Arc::new(LocalExecutor::new()));
         let info = service.get_repo_info(dir.to_str().unwrap()).await.unwrap();
 
-        assert_eq!(info.owner.as_ref().map(|o| o.as_str()), Some("goya"));
+        assert_eq!(info.owner.as_ref().map(|o| o.as_str()), Some("testuser"));
         assert_eq!(info.name.as_ref().map(|n| n.as_str()), Some("repo"));
     }
 }

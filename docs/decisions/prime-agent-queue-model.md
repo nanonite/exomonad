@@ -5,7 +5,7 @@
 ## Scope and source
 
 This note studies the queue and loop boundary in the local prime-agent source
-at `/home/goya/agent-workspace/prime-agent`. The inspected implementation is
+at `/home/user/agent-workspace/prime-agent`. The inspected implementation is
 in `packages/agent/src/agent.ts` and `packages/agent/src/agent-loop.ts`, with
 API and behavior notes in `packages/agent/src/types.ts`, the package README,
 and the agent and loop tests. The observations below describe the source as

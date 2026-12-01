@@ -109,7 +109,7 @@ f2bda9d757fc   thoth-dev-network                               bridge    local
 containers: 38, volumes: 38, networks: 15
 
 ===== TEARDOWN =====
-$ docker compose -p spike1337-attempt1 -f /home/goya/tmp-1331/opencode/spike1337/docker-compose.yml down -v --remove-orphans
+$ docker compose -p spike1337-attempt1 -f /home/user/tmp-1331/opencode/spike1337/docker-compose.yml down -v --remove-orphans
  Container spike1337-attempt1-runner-1 Stopping 
  Container spike1337-attempt1-runner-1 Stopped 
  Container spike1337-attempt1-runner-1 Removing 
@@ -244,8 +244,8 @@ none
 containers:
   unchanged
 volumes:
---- /home/goya/tmp-1331/opencode/spike1337/before-vol.txt	2026-11-12 22:41:19.327651026 -0500
-+++ /home/goya/tmp-1331/opencode/spike1337/after-vol.txt	2026-11-12 22:41:30.337715495 -0500
+--- /home/user/tmp-1331/opencode/spike1337/before-vol.txt	2026-11-12 22:41:19.327651026 -0500
++++ /home/user/tmp-1331/opencode/spike1337/after-vol.txt	2026-11-12 22:41:30.337715495 -0500
 @@ -1,7 +1,6 @@
  017a4337607f0220a75cd6459b64816c29c84dd744edcd99f7b96e207b3f4ec6
  024963c82237e4b833de3484e65586bd72465f9d8a8bba0f3c692bbc16d71ca7

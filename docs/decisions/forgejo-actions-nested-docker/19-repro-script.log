@@ -1,9 +1,9 @@
 project=spike1337-repro-20261113052442-3964612
-workdir=/home/goya/tmp-1331/spike1337.M39YgP
-template=/home/goya/agent-workspace/exomonad/tests/e2e/lib/forgejo/docker-compose.actions.yml
-template file: 1db7af3f87826cca719d8c9301cfe621e00248d725021d1650312e1ef7b6b1c8  /home/goya/agent-workspace/exomonad/tests/e2e/lib/forgejo/docker-compose.actions.yml
-template file: 8a7256e4062a20086f37a2e294e8f993e502dbcd5071b4e8d0071e50e598ee12  /home/goya/agent-workspace/exomonad/tests/e2e/lib/forgejo/runner-config.yml
-template file: 959249283516c705dceb50f4d2028d1e2a594077510107cb4939e7496bcfd528  /home/goya/agent-workspace/exomonad/tests/e2e/lib/forgejo/runner-entrypoint.sh
+workdir=/home/user/tmp-1331/spike1337.M39YgP
+template=<repo-root>/tests/e2e/lib/forgejo/docker-compose.actions.yml
+template file: 1db7af3f87826cca719d8c9301cfe621e00248d725021d1650312e1ef7b6b1c8  <repo-root>/tests/e2e/lib/forgejo/docker-compose.actions.yml
+template file: 8a7256e4062a20086f37a2e294e8f993e502dbcd5071b4e8d0071e50e598ee12  <repo-root>/tests/e2e/lib/forgejo/runner-config.yml
+template file: 959249283516c705dceb50f4d2028d1e2a594077510107cb4939e7496bcfd528  <repo-root>/tests/e2e/lib/forgejo/runner-entrypoint.sh
 template check: no container_name
 starting forgejo and dind from the checked-in template
 $ compose up -d --wait forgejo dind
@@ -127,7 +127,7 @@ run 2: same workflow after the image is loaded
 2026-11-13T05:24:56.5503315Z 🏁  Job succeeded
 PASS: missing image failed; after docker save | docker load the job succeeded
 PASS: the job container resolved forgejo through the template's host mapping
-teardown: docker compose -p spike1337-repro-20261113052442-3964612 -f /home/goya/agent-workspace/exomonad/tests/e2e/lib/forgejo/docker-compose.actions.yml down -v --remove-orphans
+teardown: docker compose -p spike1337-repro-20261113052442-3964612 -f <repo-root>/tests/e2e/lib/forgejo/docker-compose.actions.yml down -v --remove-orphans
  Container spike1337-repro-20261113052442-3964612-runner-1 Stopping 
  Container spike1337-repro-20261113052442-3964612-runner-1 Stopped 
  Container spike1337-repro-20261113052442-3964612-runner-1 Removing 

@@ -15667,7 +15667,7 @@ mod tests {
     fn set_git_remote_override_persists_and_resolves() {
         let tmp = init_temp_git_repo(&[
             ("origin", "https://github.com/nanonite/repo.git"),
-            ("forgejo", "http://localhost:3000/goya/repo.git"),
+            ("forgejo", "http://localhost:3000/testuser/repo.git"),
         ]);
         set_git_remote_override(tmp.path(), "forgejo").unwrap();
         assert_eq!(resolve_git_remote(tmp.path()), "forgejo");
@@ -15677,7 +15677,7 @@ mod tests {
     fn configure_forgejo_remote_targets_configured_remote_not_origin() {
         let tmp = init_temp_git_repo(&[
             ("origin", "git@github.com:nanonite/repo.git"),
-            ("forgejo", "git@localhost:goya/repo.git"),
+            ("forgejo", "git@localhost:testuser/repo.git"),
         ]);
 
         configure_forgejo_remote(tmp.path(), "http://localhost:3000", "token-123", "forgejo")
@@ -15691,7 +15691,7 @@ mod tests {
             .to_string();
         assert_eq!(
             forgejo_url,
-            "http://forgejo_pat:token-123@localhost:3000/goya/repo.git"
+            "http://forgejo_pat:token-123@localhost:3000/testuser/repo.git"
         );
 
         let origin_url =

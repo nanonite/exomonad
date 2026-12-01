@@ -78,9 +78,9 @@ files inside the runner container, so the evidence names the bytes that ran
 (`19-repro-script.log`):
 
 ```text
-template file: 1db7af3f87826cca719d8c9301cfe621e00248d725021d1650312e1ef7b6b1c8  /home/goya/agent-workspace/exomonad/tests/e2e/lib/forgejo/docker-compose.actions.yml
-template file: 8a7256e4062a20086f37a2e294e8f993e502dbcd5071b4e8d0071e50e598ee12  /home/goya/agent-workspace/exomonad/tests/e2e/lib/forgejo/runner-config.yml
-template file: 959249283516c705dceb50f4d2028d1e2a594077510107cb4939e7496bcfd528  /home/goya/agent-workspace/exomonad/tests/e2e/lib/forgejo/runner-entrypoint.sh
+template file: 1db7af3f87826cca719d8c9301cfe621e00248d725021d1650312e1ef7b6b1c8  <repo-root>/tests/e2e/lib/forgejo/docker-compose.actions.yml
+template file: 8a7256e4062a20086f37a2e294e8f993e502dbcd5071b4e8d0071e50e598ee12  <repo-root>/tests/e2e/lib/forgejo/runner-config.yml
+template file: 959249283516c705dceb50f4d2028d1e2a594077510107cb4939e7496bcfd528  <repo-root>/tests/e2e/lib/forgejo/runner-entrypoint.sh
 template check: no container_name
 ```
 
@@ -475,7 +475,7 @@ Recommendation:
 
 - **Smallest change:** build one purpose image from `node:lts` and add the
   `just` binary. The host already has `just 1.49.0`
-  (`/home/goya/.cargo/bin/just`, `18b-host-just.txt`), so a build step can
+  (`/home/user/.cargo/bin/just`, `18b-host-just.txt`), so a build step can
   `COPY` it in, or the image can `cargo install just` once on a networked host.
   This gives all four tools and keeps the already-cached node runtime.
 - **Smaller final image:** base on `ubuntu:24.04` and install `git`,

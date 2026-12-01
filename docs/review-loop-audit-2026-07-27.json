@@ -1,6 +1,6 @@
 {
   "snapshot_date": "2026-07-27",
-  "source_repository": "/home/goya/storage/RustDebuggerRepo",
+  "source_repository": "/home/user/storage/RustDebuggerRepo",
   "source_command": "chainlink issue list --json --status all --label review-stuck",
   "review_stuck_total": 123,
   "open": 106,

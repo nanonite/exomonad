@@ -1948,7 +1948,7 @@ fi
 # Reuses the same Phase 0 build, fresh WASM, isolated homes and a run-scoped
 # tmux server; the retained source is read-only and byte-compared.
 if [[ "${E2E_DISPATCH_COLLISION_ONLY:-0}" == "1" ]]; then
-    DISPATCH_RETAINED="${E2E_DISPATCH_RETAINED:-/home/goya/beast-workspace/workspace/.exo/tl-loop/repair-backups/controlled-plan-20261119T022328Z}"
+    DISPATCH_RETAINED="${E2E_DISPATCH_RETAINED:-<beast-workspace>/.exo/tl-loop/repair-backups/controlled-plan-20261119T022328Z}"
     [[ -d "$DISPATCH_RETAINED" ]] \
         || e2e_fail "the retained dispatch evidence directory is missing: $DISPATCH_RETAINED"
     AGGREGATE_TMUX_TMPDIR="$(mktemp -d "${E2E_TMUX_TMPDIR_ROOT:-${TMPDIR:-/tmp}}/exo1511-dispatch-tmux.XXXXXX")"
@@ -1971,7 +1971,7 @@ fi
 # stopped through the supported workspace shutdown, the host is killed, and the
 # restart must reconcile exactly once.
 if [[ "${E2E_DISPATCH_INTERRUPT_ONLY:-0}" == "1" ]]; then
-    DISPATCH_RETAINED="${E2E_DISPATCH_RETAINED:-/home/goya/beast-workspace/workspace/.exo/tl-loop/repair-backups/controlled-plan-20261119T022328Z}"
+    DISPATCH_RETAINED="${E2E_DISPATCH_RETAINED:-<beast-workspace>/.exo/tl-loop/repair-backups/controlled-plan-20261119T022328Z}"
     [[ -d "$DISPATCH_RETAINED" ]] \
         || e2e_fail "the retained dispatch evidence directory is missing: $DISPATCH_RETAINED"
     AGGREGATE_TMUX_TMPDIR="$(mktemp -d "${E2E_TMUX_TMPDIR_ROOT:-${TMPDIR:-/tmp}}/exo1511-dispatch-tmux.XXXXXX")"
@@ -2052,7 +2052,7 @@ fi
 if [[ "${E2E_STORED_PROOF_LITERAL:-0}" == "1" ]]; then
     [[ "${E2E_STORED_PROOF_ONLY:-0}" == "1" ]] \
         || e2e_fail "E2E_STORED_PROOF_LITERAL=1 also requires E2E_STORED_PROOF_ONLY=1"
-    STORED_PROOF_RETAINED="${E2E_STORED_PROOF_RETAINED:-/home/goya/beast-workspace/workspace/.exo/tl-loop/repair-backups/controlled-plan-20261119T022328Z}"
+    STORED_PROOF_RETAINED="${E2E_STORED_PROOF_RETAINED:-<beast-workspace>/.exo/tl-loop/repair-backups/controlled-plan-20261119T022328Z}"
     [[ -d "$STORED_PROOF_RETAINED" ]] \
         || e2e_fail "the retained stored-proof backup directory is missing: $STORED_PROOF_RETAINED"
     AGGREGATE_TMUX_TMPDIR="$(mktemp -d "${E2E_TMUX_TMPDIR_ROOT:-${TMPDIR:-/tmp}}/exo1433-literal-tmux.XXXXXX")"

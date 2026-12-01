@@ -2,7 +2,7 @@
 
 Snapshot date: 2026-07-27
 
-Source: `/home/goya/storage/RustDebuggerRepo`, queried with:
+Source: `/home/user/storage/RustDebuggerRepo`, queried with:
 
 ```text
 chainlink issue list --json --status all --label review-stuck

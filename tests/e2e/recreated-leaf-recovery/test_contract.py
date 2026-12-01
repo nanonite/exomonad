@@ -1591,7 +1591,7 @@ def test_a_long_tmpdir_cannot_produce_an_unbindable_socket() -> None:
     """A caller's TMPDIR never decides whether a socket fits.
 
     ``sun_path`` is 107 bytes, so a root handed out by ``tempfile`` under a long
-    ``TMPDIR`` -- the lead's shell had ``TMPDIR=/home/goya/agent-workspace/
+    ``TMPDIR`` -- the lead's shell had ``TMPDIR=/home/user/agent-workspace/
     exomonad`` -- yields a socket path the kernel refuses to bind, and the
     failure surfaces as ``OSError: AF_UNIX path too long`` from whichever end
     gets there first. The harness's own roots are pinned to ``/tmp`` instead, so

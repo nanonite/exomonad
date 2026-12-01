@@ -5,6 +5,6 @@
     "transcript": "fixture-only private transcript"
   },
   "fake_token": "ghp_FAKE_TOKEN_FOR_FIXTURES_ONLY_123456",
-  "path": "/home/goya/private/project",
+  "path": "/home/user/private/project",
   "url": "https://example.invalid/private"
 }

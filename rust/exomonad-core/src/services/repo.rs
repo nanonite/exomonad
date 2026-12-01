@@ -639,7 +639,7 @@ mod tests {
 
     #[test]
     fn test_parse_github_url_rejects_local_path_with_fix() {
-        let err = parse_github_url("/home/goya/bare/backrooms.git")
+        let err = parse_github_url("/home/user/bare/backrooms.git")
             .expect_err("local paths must not parse as owner/repo")
             .to_string();
 
@@ -666,7 +666,7 @@ mod tests {
     #[tokio::test]
     async fn get_repo_info_auto_detects_origin_when_no_override_configured() {
         let tmp = init_repo_with_remotes(&[
-            ("forgejo", "http://localhost:3000/goya/repo.git"),
+            ("forgejo", "http://localhost:3000/testuser/repo.git"),
             ("origin", "https://github.com/nanonite/repo.git"),
         ])
         .await;
@@ -681,7 +681,7 @@ mod tests {
     async fn get_repo_info_honors_exomonad_remote_override() {
         let tmp = init_repo_with_remotes(&[
             ("origin", "https://github.com/nanonite/repo.git"),
-            ("forgejo", "http://localhost:3000/goya/repo.git"),
+            ("forgejo", "http://localhost:3000/testuser/repo.git"),
         ])
         .await;
         assert_fixture_git_root(tmp.path()).unwrap();
@@ -695,7 +695,7 @@ mod tests {
 
         let info = get_repo_info(tmp.path()).await.unwrap();
 
-        assert_eq!(info.owner.as_str(), "goya");
+        assert_eq!(info.owner.as_str(), "testuser");
         assert_eq!(info.repo.as_str(), "repo");
     }
 
@@ -710,7 +710,7 @@ mod tests {
     #[tokio::test]
     async fn configured_remote_returns_configured_value() {
         let tmp =
-            init_repo_with_remotes(&[("forgejo", "http://localhost:3000/goya/repo.git")]).await;
+            init_repo_with_remotes(&[("forgejo", "http://localhost:3000/testuser/repo.git")]).await;
         assert_fixture_git_root(tmp.path()).unwrap();
         Command::new("git")
             .args(["config", "--local", "exomonad.remote", "forgejo"])
@@ -746,7 +746,7 @@ mod tests {
             ("origin", "https://github.com/nanonite/repo.git"),
             (
                 "forgejo",
-                "https://x-access-token:secret-token@forge.example.com/goya/repo.git",
+                "https://x-access-token:secret-token@forge.example.com/testuser/repo.git",
             ),
         ])
         .await;
@@ -762,14 +762,14 @@ mod tests {
 
         let identity = get_repository_identity(tmp.path()).await.unwrap();
 
-        assert_eq!(identity.owner.as_str(), "goya");
+        assert_eq!(identity.owner.as_str(), "testuser");
         assert_eq!(identity.repo.as_str(), "repo");
         assert_eq!(identity.base_branch, "main");
         assert_eq!(identity.remote_name, "forgejo");
         assert_eq!(identity.forge_host, "forge.example.com");
         assert_eq!(
             identity.remote_url,
-            "https://forge.example.com/goya/repo.git"
+            "https://forge.example.com/testuser/repo.git"
         );
         assert!(!identity.remote_url.contains("secret-token"));
         assert!(!identity.remote_url.contains("x-access-token"));

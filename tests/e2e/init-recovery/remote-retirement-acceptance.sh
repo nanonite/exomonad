@@ -32,7 +32,7 @@ MOCK_SERVER="$SOURCE_ROOT/tests/e2e/init-recovery/remote-retirement-forgejo.py"
 TMUX_SOCKET_DIR="${TMUX_TMPDIR:?run-scoped TMUX_TMPDIR required by the harness}"
 STEPS="${E2E_REMOTE_RETIREMENT_STEP:-all}"
 RETAIN="${E2E_REMOTE_RETIREMENT_RETAIN:-}"
-OLD_BIN="${E2E_REMOTE_RETIREMENT_OLD_BIN:-/home/goya/tmp-pt/loop-1611/wk/old-1611-target/debug/exomonad}"
+OLD_BIN="${E2E_REMOTE_RETIREMENT_OLD_BIN:-/home/user/tmp-pt/loop-1611/wk/old-1611-target/debug/exomonad}"
 OLD_REFUSAL_LOG="${E2E_REMOTE_RETIREMENT_OLD_REFUSAL:-}"
 
 MOCK_PID=""

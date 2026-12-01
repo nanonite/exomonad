@@ -1,7 +1,7 @@
 2026-12-01T03:46:46.624496Z  INFO exomonad::init: Validated ExoMonad runtime compatibility server_build="ded35037283aacd69fdba4b44e3d2abde36e3a34" controller_build="ded35037283aacd69fdba4b44e3d2abde36e3a34" protocol_version=1 publication_registry_schema=2 plan_compatibility_version=2
 ExoMonad --recreate destruction plan:
 Worktrees:
-  /home/goya/.cache/exomonad-e2e/init-recovery.kguc0bc5/remote-retirement/oldcode/repo/.exo/worktrees/stage
+  ~/.cache/exomonad-e2e/init-recovery.kguc0bc5/remote-retirement/oldcode/repo/.exo/worktrees/stage
 PRs to close:
   (none)
 Publication records to remove:
@@ -19,7 +19,7 @@ Protected PRs:
 2026-12-01T03:46:46.718343Z  INFO exomonad::init: Validated ExoMonad runtime compatibility server_build="ded35037283aacd69fdba4b44e3d2abde36e3a34" controller_build="ded35037283aacd69fdba4b44e3d2abde36e3a34" protocol_version=1 publication_registry_schema=2 plan_compatibility_version=2
 ExoMonad --recreate destruction plan:
 Worktrees:
-  /home/goya/.cache/exomonad-e2e/init-recovery.kguc0bc5/remote-retirement/oldcode/repo/.exo/worktrees/stage
+  ~/.cache/exomonad-e2e/init-recovery.kguc0bc5/remote-retirement/oldcode/repo/.exo/worktrees/stage
 PRs to close:
   (none)
 Publication records to remove:

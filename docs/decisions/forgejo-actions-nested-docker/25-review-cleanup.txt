@@ -11,7 +11,7 @@ $ docker volume inspect 3409d474047a0b099826fbef00ae2149667d4a9b0068e219109cb6ce
         "Labels": {
             "com.docker.volume.anonymous": ""
         },
-        "Mountpoint": "/home/goya/docker/volumes/3409d474047a0b099826fbef00ae2149667d4a9b0068e219109cb6cedfd4b3bb/_data",
+        "Mountpoint": "/home/user/docker/volumes/3409d474047a0b099826fbef00ae2149667d4a9b0068e219109cb6cedfd4b3bb/_data",
         "Name": "3409d474047a0b099826fbef00ae2149667d4a9b0068e219109cb6cedfd4b3bb",
         "Options": null,
         "Scope": "local"
@@ -26,7 +26,7 @@ $ docker volume inspect fc31a001a23a88f1e02237c4a182c7b9aaa714f6f430554e70c636e7
         "Labels": {
             "com.docker.volume.anonymous": ""
         },
-        "Mountpoint": "/home/goya/docker/volumes/fc31a001a23a88f1e02237c4a182c7b9aaa714f6f430554e70c636e7b16314bc/_data",
+        "Mountpoint": "/home/user/docker/volumes/fc31a001a23a88f1e02237c4a182c7b9aaa714f6f430554e70c636e7b16314bc/_data",
         "Name": "fc31a001a23a88f1e02237c4a182c7b9aaa714f6f430554e70c636e7b16314bc",
         "Options": null,
         "Scope": "local"
