@@ -11,14 +11,18 @@
 //!    before changing anything. It archives the recoverable records, writes a
 //!    backup ref at the actual head, journals every phase, and only then removes
 //!    the worktree and local branch ref. Remote refs, identities, publication
-//!    records, and history are never rewritten; a completed operation retires
-//!    the exact branch through its immutable journal.
+//!    records, and history are never rewritten by the default PRESERVE-REMOTE
+//!    mode; it records the exact remote head so a completed operation can
+//!    retire the branch while the remote is retained. DELETE-REMOTE is a
+//!    separate opt-in that deletes only the exact verified remote ref under a
+//!    lease.
 
 use super::{
     append_stale_invocation_recovery_as, build_recreate_plan_with_probe, classify_live_invocation,
-    current_time_millis, durable_leaf_slice_state, git_branch_exists, git_ref_sha,
-    read_invocation_conservatively, read_published_heads, recreate_forgejo_client,
-    recreate_root_branch, recreate_worktree_paths, same_path, server_socket_is_healthy,
+    current_time_millis, delete_remote_branch_with_lease, durable_leaf_slice_state,
+    git_branch_exists, git_ref_sha, read_invocation_conservatively, read_published_heads,
+    recreate_forgejo_client, recreate_remote_name, recreate_root_branch, recreate_worktree_paths,
+    remote_branch_sha, remote_is_configured, same_path, server_socket_is_healthy,
     worktree_is_dirty, Config, DurableSliceState, GateKind, GitWorktreeService, InvocationLiveness,
     LeafBranchCleanup, LivenessProbe, OrderedBranchCleanup, PublishedHead, StaleInvocationEvidence,
 };
@@ -71,6 +75,11 @@ enum CleanupCommand {
         /// Operator reason recorded in the immutable operation record.
         #[arg(long)]
         reason: String,
+        /// Separate opt-in: delete the exact verified remote refs for the
+        /// named targets after preserving their heads. Without this flag a
+        /// remote ref is never deleted.
+        #[arg(long)]
+        delete_remote: bool,
     },
 }
 
@@ -103,6 +112,7 @@ pub(crate) async fn run(args: CleanupArgs) -> Result<()> {
             inventory_fingerprint,
             targets,
             reason,
+            delete_remote,
         } => {
             let bytes = std::fs::read(&inventory)
                 .with_context(|| format!("read inventory {}", inventory.display()))?;
@@ -132,6 +142,11 @@ pub(crate) async fn run(args: CleanupArgs) -> Result<()> {
                 schema_version: CLEANUP_SCHEMA_VERSION,
                 inventory_fingerprint: observed.fingerprint,
                 reason,
+                remote_mode: if delete_remote {
+                    RemoteMode::DeleteRemote
+                } else {
+                    RemoteMode::PreserveRemote
+                },
                 targets: authorized,
             };
             let config = Config::discover_from(&project_root, &|_| None)?;
@@ -180,6 +195,25 @@ pub(crate) struct CleanupProbe {
     pub(crate) pr_lookups: Option<HashMap<u64, PrLookup>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HeadSource {
+    #[default]
+    Local,
+    Remote,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RemoteMode {
+    /// The default: preserve every remote ref and record the exact head.
+    #[default]
+    PreserveRemote,
+    /// A separate opt-in that deletes the exact verified remote ref with a
+    /// lease after its head is preserved in a backup ref.
+    DeleteRemote,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum TargetKind {
@@ -187,6 +221,13 @@ pub(crate) enum TargetKind {
     LeafBranch,
     BranchRef,
     Worktree,
+    /// A branch that exists only on the remote. Its actual head is the remote
+    /// head and it is preserved by fetching that object into a backup ref.
+    RemoteBranch,
+    /// A branch already retired by a completed cleanup operation. It is
+    /// listed so the new inventory recognizes the prior operation instead of
+    /// re-enumerating it as fresh residue.
+    RetiredBranch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +239,14 @@ pub(crate) struct CleanupTarget {
     pub(crate) worktree: Option<String>,
     pub(crate) actual_head: Option<String>,
     pub(crate) recorded_head: Option<String>,
+    #[serde(default)]
+    pub(crate) head_source: HeadSource,
+    #[serde(default)]
+    pub(crate) remote_name: Option<String>,
+    #[serde(default)]
+    pub(crate) remote_head: Option<String>,
+    #[serde(default)]
+    pub(crate) retired_by: Option<String>,
     pub(crate) pr_numbers: Vec<u64>,
     pub(crate) pr_state: Option<String>,
     pub(crate) pr_head: Option<String>,
@@ -233,6 +282,8 @@ pub(crate) struct CleanupAuthorization {
     pub(crate) schema_version: u32,
     pub(crate) inventory_fingerprint: String,
     pub(crate) reason: String,
+    #[serde(default)]
+    pub(crate) remote_mode: RemoteMode,
     pub(crate) targets: Vec<AuthorizedTarget>,
 }
 
@@ -290,6 +341,14 @@ struct OperationTargetRecord {
     worktree: Option<String>,
     actual_head: Option<String>,
     recorded_head: Option<String>,
+    #[serde(default)]
+    head_source: HeadSource,
+    #[serde(default)]
+    remote_name: Option<String>,
+    #[serde(default)]
+    remote_head: Option<String>,
+    #[serde(default)]
+    remote_mode: RemoteMode,
     pr_numbers: Vec<u64>,
     pr_state: Option<String>,
     pr_head: Option<String>,
@@ -334,6 +393,9 @@ pub(crate) struct Retirement {
     pub(crate) operation_id: String,
     pub(crate) actual_head: String,
     pub(crate) backup_ref: String,
+    pub(crate) remote_mode: RemoteMode,
+    pub(crate) remote_name: Option<String>,
+    pub(crate) remote_head: Option<String>,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -803,6 +865,14 @@ async fn ordered_target(
 ) -> Result<CleanupTarget> {
     let branch = cleanup.spec.branch.clone();
     let actual_head = git_ref_sha(project_dir, &format!("refs/heads/{branch}"))?;
+    let remote = recreate_remote_name(project_dir);
+    let remote_head = if remote_is_configured(project_dir, &remote) {
+        remote_branch_sha(project_dir, &remote, &branch)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     let recorded_head = publications
         .iter()
         .find(|publication| publication.head_branch == branch)
@@ -842,6 +912,10 @@ async fn ordered_target(
                 worktree: Some(cleanup.spec.worktree.display().to_string()),
                 actual_head: actual_head.clone(),
                 recorded_head: recorded_head.clone(),
+                head_source: HeadSource::Local,
+                remote_name: Some(remote.clone()),
+                remote_head: remote_head.clone(),
+                retired_by: None,
                 pr_numbers: pr_numbers.clone(),
                 pr_state: None,
                 pr_head: None,
@@ -882,6 +956,10 @@ async fn ordered_target(
         worktree: Some(cleanup.spec.worktree.display().to_string()),
         actual_head,
         recorded_head,
+        head_source: HeadSource::Local,
+        remote_name: Some(remote),
+        remote_head,
+        retired_by: None,
         pr_numbers,
         pr_state,
         pr_head,
@@ -906,7 +984,18 @@ async fn leaf_target(
     probe: &LivenessProbe,
 ) -> Result<CleanupTarget> {
     let branch = cleanup.branch.clone();
-    let actual_head = git_ref_sha(project_dir, &format!("refs/heads/{branch}"))?;
+    let local_head = git_ref_sha(project_dir, &format!("refs/heads/{branch}"))?;
+    let remote = cleanup.remote_name.clone();
+    let remote_head = cleanup.remote_head.clone();
+    // A remote-only branch (interrupted cleanup, or a closed/merged PR whose
+    // local ref is already gone) is preserved from the actual remote head.
+    // The local head still wins when both exist; the plan has already proved
+    // that any surviving refs agree before this target is cleanable.
+    let (actual_head, head_source) = match (local_head, remote_head.clone()) {
+        (Some(local), _) => (Some(local), HeadSource::Local),
+        (None, Some(remote_head)) => (Some(remote_head), HeadSource::Remote),
+        (None, None) => (None, HeadSource::Local),
+    };
     let recorded_head = Some(cleanup.head_sha.clone());
     let pr_numbers = vec![cleanup.pr_number];
     let prs_allow = prs_allow_cleanup(&pr_numbers, lookups);
@@ -933,12 +1022,21 @@ async fn leaf_target(
         let agent_dir = project_dir.join(".exo/agents").join(agent);
         if let Some(record) = read_invocation_conservatively(&agent_dir).await {
             if record.is_live() {
-                match classify_live_invocation(&agent_dir, agent, &record, probe).await? {
+                match classify_live_invocation(project_dir, &agent_dir, agent, &record, probe)
+                    .await?
+                {
                     InvocationLiveness::NotLive => {}
                     InvocationLiveness::Live { reason } => invocation = reason,
                     InvocationLiveness::Stale { evidence } => {
                         invocation = evidence.summary();
                         stale_invocation = Some(evidence);
+                    }
+                    InvocationLiveness::LegacyStale { evidence } => {
+                        invocation = evidence.summary();
+                    }
+                    InvocationLiveness::LegacyGated { evidence, reason } => {
+                        invocation = reason;
+                        let _ = evidence;
                     }
                 }
             }
@@ -964,6 +1062,10 @@ async fn leaf_target(
                 .map(|path| path.display().to_string()),
             actual_head: actual_head.clone(),
             recorded_head: recorded_head.clone(),
+            head_source,
+            remote_name: Some(remote.clone()),
+            remote_head: remote_head.clone(),
+            retired_by: None,
             pr_numbers: pr_numbers.clone(),
             pr_state: None,
             pr_head: None,
@@ -1017,6 +1119,10 @@ async fn leaf_target(
             .map(|path| path.display().to_string()),
         actual_head,
         recorded_head,
+        head_source,
+        remote_name: Some(remote),
+        remote_head,
+        retired_by: None,
         pr_numbers,
         pr_state,
         pr_head,
@@ -1057,6 +1163,10 @@ fn orphan_worktree_target(project_dir: &Path, path: &Path) -> CleanupTarget {
         worktree: Some(path.display().to_string()),
         actual_head,
         recorded_head: None,
+        head_source: HeadSource::Local,
+        remote_name: None,
+        remote_head: None,
+        retired_by: None,
         pr_numbers: Vec::new(),
         pr_state: None,
         pr_head: None,
@@ -1090,6 +1200,10 @@ fn orphan_branch_target(project_dir: &Path, branch: &str, root_branch: &str) -> 
             .ok()
             .flatten(),
         recorded_head: None,
+        head_source: HeadSource::Local,
+        remote_name: None,
+        remote_head: None,
+        retired_by: None,
         pr_numbers: Vec::new(),
         pr_state: None,
         pr_head: None,
@@ -1105,9 +1219,158 @@ fn orphan_branch_target(project_dir: &Path, branch: &str, root_branch: &str) -> 
     }
 }
 
+/// A recognized prior retirement: the branch is gone locally, its backup ref
+/// proves the preserved head, and a completed operation recorded the exact
+/// remote head. It is listed so inventory covers the whole old run without
+/// presenting it as fresh residue.
+fn retired_target(
+    project_dir: &Path,
+    publication: &PublishedHead,
+    retirement: &Retirement,
+    remote: &str,
+    lookups: &HashMap<u64, PrLookup>,
+    root_branch: &str,
+) -> CleanupTarget {
+    let branch = publication.head_branch.clone();
+    let pr_numbers = vec![publication.pr_number];
+    let (pr_state, pr_head) = pr_summary(&pr_numbers, lookups);
+    let main_branch = branch == root_branch || branch == "main" || branch == "master";
+    let mut blocking_reasons = vec![format!(
+        "already retired by cleanup operation {}; its backup ref {} preserves the head and the remote is retained under {:?}",
+        retirement.operation_id, retirement.backup_ref, retirement.remote_mode
+    )];
+    if main_branch {
+        blocking_reasons.push("main/default branch is never cleaned".to_owned());
+    }
+    let agent = publication.author_agent.clone();
+    let identity = agent
+        .as_deref()
+        .map(|agent| {
+            project_dir
+                .join(".exo/agents")
+                .join(agent)
+                .join("identity.json")
+                .exists()
+        })
+        .map(|present| if present { "present" } else { "missing" })
+        .unwrap_or("absent")
+        .to_owned();
+    let durable_slice = durable_leaf_slice_state(project_dir, publication);
+    CleanupTarget {
+        id: format!("retired:{branch}"),
+        kind: TargetKind::RetiredBranch,
+        branch: Some(branch.clone()),
+        agent,
+        worktree: None,
+        actual_head: Some(retirement.actual_head.clone()),
+        recorded_head: Some(publication.head_sha.clone()),
+        head_source: HeadSource::Local,
+        remote_name: Some(remote.to_owned()),
+        remote_head: retirement.remote_head.clone(),
+        retired_by: Some(retirement.operation_id.clone()),
+        pr_numbers,
+        pr_state,
+        pr_head,
+        identity,
+        durable_slice: durable_slice_label(durable_slice).to_owned(),
+        invocation: "already retired".to_owned(),
+        dirty: false,
+        main_branch,
+        cleanable: false,
+        blocking_reasons,
+        evidence_sha256: String::new(),
+        stale_invocation: None,
+    }
+}
+
+/// Build a remote-only target for a publication whose local branch and
+/// worktree are already gone. The actual head is the remote head; applying it
+/// fetches that exact object into the operation's backup ref before any
+/// removal, and never deletes the remote without the separate opt-in.
+fn remote_only_target(
+    project_dir: &Path,
+    publication: &PublishedHead,
+    remote: &str,
+    remote_head: Option<String>,
+    lookups: &HashMap<u64, PrLookup>,
+    root_branch: &str,
+) -> CleanupTarget {
+    let branch = publication.head_branch.clone();
+    let pr_numbers = vec![publication.pr_number];
+    let prs_allow = prs_allow_cleanup(&pr_numbers, lookups);
+    let (pr_state, pr_head) = pr_summary(&pr_numbers, lookups);
+    let agent = publication.author_agent.clone();
+    let identity = agent
+        .as_deref()
+        .map(|agent| {
+            project_dir
+                .join(".exo/agents")
+                .join(agent)
+                .join("identity.json")
+                .exists()
+        })
+        .map(|present| if present { "present" } else { "missing" })
+        .unwrap_or("absent")
+        .to_owned();
+    let durable_slice = durable_leaf_slice_state(project_dir, publication);
+    let main_branch = branch == root_branch || branch == "main" || branch == "master";
+    let mut blocking_reasons = Vec::new();
+    if main_branch {
+        blocking_reasons.push("main/default branch is never cleaned".to_owned());
+    }
+    if remote_head.is_none() {
+        blocking_reasons.push("remote branch head is absent or cannot be inspected".to_owned());
+    }
+    blocking_reasons.extend(pr_blockers(&pr_numbers, lookups));
+    if publication.author_agent.as_deref().is_some_and(|agent| {
+        project_dir
+            .join(".exo/agents")
+            .join(agent)
+            .join("invocation.json")
+            .exists()
+    }) {
+        blocking_reasons.push(
+            "a recorded invocation exists; use the ordered/leaf target so evidence is collected"
+                .to_owned(),
+        );
+    }
+    if !prs_allow {
+        blocking_reasons
+            .push("no closed or merged publication authorizes leaving the remote only".to_owned());
+    }
+    blocking_reasons.sort();
+    blocking_reasons.dedup();
+    CleanupTarget {
+        id: format!("remote:{branch}"),
+        kind: TargetKind::RemoteBranch,
+        branch: Some(branch),
+        agent,
+        worktree: None,
+        actual_head: remote_head.clone(),
+        recorded_head: Some(publication.head_sha.clone()),
+        head_source: HeadSource::Remote,
+        remote_name: Some(remote.to_owned()),
+        remote_head,
+        retired_by: None,
+        pr_numbers,
+        pr_state,
+        pr_head,
+        identity,
+        durable_slice: durable_slice_label(durable_slice).to_owned(),
+        invocation: "none".to_owned(),
+        dirty: false,
+        main_branch,
+        cleanable: blocking_reasons.is_empty(),
+        blocking_reasons,
+        evidence_sha256: String::new(),
+        stale_invocation: None,
+    }
+}
+
 /// Build the read-only inventory. The candidate list and its gates come from
-/// the same plan builder `init --recreate` uses; this function only adds the
-/// audited evidence, stable ids, and hashes.
+/// the same plan builder `init --recreate` uses; this function adds the
+/// audited evidence, stable ids, remote-only targets, recognized prior
+/// retirements, and hashes.
 pub(crate) async fn build_inventory_with_probe(
     project_dir: &Path,
     config: &Config,
@@ -1122,6 +1385,11 @@ pub(crate) async fn build_inventory_with_probe(
     }
     for branch in &plan.leaf_branches {
         numbers.insert(branch.pr_number);
+    }
+    for publication in &publications {
+        if !publication.head_branch.trim().is_empty() {
+            numbers.insert(publication.pr_number);
+        }
     }
     let lookups = match &probe.pr_lookups {
         Some(lookups) => lookups.clone(),
@@ -1183,6 +1451,62 @@ pub(crate) async fn build_inventory_with_probe(
             continue;
         }
         targets.push(orphan_branch_target(project_dir, &branch, &root_branch));
+    }
+    let remote = recreate_remote_name(project_dir);
+    let remote_configured = remote_is_configured(project_dir, &remote);
+    for publication in &publications {
+        let branch = publication.head_branch.trim();
+        if branch.is_empty() || branch == "main" || branch == "master" {
+            continue;
+        }
+        let local_head = git_ref_sha(project_dir, &format!("refs/heads/{branch}"))?;
+        let worktree_present = publication
+            .author_agent
+            .as_deref()
+            .map(|agent| project_dir.join(".exo/worktrees").join(agent).exists())
+            .unwrap_or(false);
+        let already_cleanable = targets
+            .iter()
+            .any(|target| target.branch.as_deref() == Some(branch) && target.cleanable);
+        let already_retired = targets
+            .iter()
+            .any(|target| target.branch.as_deref() == Some(branch) && target.retired_by.is_some());
+        if already_retired {
+            continue;
+        }
+        if let Some(retirement) = cleanup_retirement_honored(project_dir, branch)? {
+            if !already_cleanable {
+                targets.push(retired_target(
+                    project_dir,
+                    publication,
+                    &retirement,
+                    &remote,
+                    &lookups,
+                    &root_branch,
+                ));
+            }
+            continue;
+        }
+        if local_head.is_some() || worktree_present || already_cleanable {
+            continue;
+        }
+        let remote_head = if remote_configured {
+            remote_branch_sha(project_dir, &remote, branch)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        if remote_head.is_some() {
+            targets.push(remote_only_target(
+                project_dir,
+                publication,
+                &remote,
+                remote_head,
+                &lookups,
+                &root_branch,
+            ));
+        }
     }
     targets.sort_by(|left, right| left.id.cmp(&right.id));
     targets.dedup_by(|left, right| left.id == right.id);
@@ -1319,6 +1643,49 @@ fn archive_target_records(
     Ok(hashes)
 }
 
+fn git_object_exists(project_dir: &Path, head: &str) -> bool {
+    std::process::Command::new("git")
+        .args(["cat-file", "-e", &format!("{head}^{{commit}}")])
+        .current_dir(project_dir)
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+fn fetch_remote_head(project_dir: &Path, remote: &str, branch: &str, expected: &str) -> Result<()> {
+    let output = std::process::Command::new("git")
+        .args([
+            "fetch",
+            "--no-tags",
+            remote,
+            &format!("refs/heads/{branch}"),
+        ])
+        .current_dir(project_dir)
+        .output()
+        .with_context(|| format!("failed to fetch remote branch {remote}/{branch}"))?;
+    if !output.status.success() {
+        bail!(
+            "failed to fetch remote branch {remote}/{branch}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let fetched = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", "FETCH_HEAD"])
+        .current_dir(project_dir)
+        .output()
+        .context("failed to resolve the fetched remote head")?;
+    if !fetched.status.success() {
+        bail!("the fetched remote branch {remote}/{branch} has no resolvable head");
+    }
+    let observed = String::from_utf8_lossy(&fetched.stdout).trim().to_owned();
+    if observed != expected {
+        bail!(
+            "remote branch {remote}/{branch} head changed from the authorized {expected} to {observed}; refusing to preserve a different object"
+        );
+    }
+    Ok(())
+}
+
 fn ensure_backup_ref(
     project_dir: &Path,
     operation_id: &str,
@@ -1333,12 +1700,39 @@ fn ensure_backup_ref(
         .as_deref()
         .context("a cleanable target must have an actual head")?;
     let reference = format!("{BACKUP_REF_ROOT}/{operation_id}/{branch}");
-    match git_ref_sha(project_dir, &reference)? {
-        Some(existing) if existing == actual => {}
-        Some(existing) => bail!(
-            "cleanup backup ref {reference} already points at {existing}, not the authorized head {actual}"
-        ),
-        None => git_update_ref(project_dir, &reference, actual)?,
+    if target.head_source == HeadSource::Remote {
+        let remote = target
+            .remote_name
+            .as_deref()
+            .context("a remote-only target must name its remote")?;
+        match git_ref_sha(project_dir, &reference)? {
+            Some(existing) if existing == actual => {}
+            Some(existing) => bail!(
+                "cleanup backup ref {reference} already points at {existing}, not the authorized head {actual}"
+            ),
+            None => {
+                fetch_remote_head(project_dir, remote, branch, actual)?;
+                if !git_object_exists(project_dir, actual) {
+                    bail!(
+                        "remote head {actual} for {remote}/{branch} is not present locally after fetch; refusing to write an unverifiable backup ref"
+                    );
+                }
+                git_update_ref(project_dir, &reference, actual)?;
+            }
+        }
+        if !git_object_exists(project_dir, actual) {
+            bail!(
+                "cleanup backup ref {reference} names {actual}, but that object is not present; refusing"
+            );
+        }
+    } else {
+        match git_ref_sha(project_dir, &reference)? {
+            Some(existing) if existing == actual => {}
+            Some(existing) => bail!(
+                "cleanup backup ref {reference} already points at {existing}, not the authorized head {actual}"
+            ),
+            None => git_update_ref(project_dir, &reference, actual)?,
+        }
     }
     let observed = git_ref_sha(project_dir, &reference)?
         .with_context(|| format!("cleanup backup ref {reference} was not written"))?;
@@ -1476,6 +1870,15 @@ fn target_after_hashes(
             .to_owned(),
         );
     }
+    if let (Some(remote), Some(branch)) = (target.remote_name.as_deref(), target.branch.as_deref())
+    {
+        if let Ok(observed) = remote_branch_sha(project_dir, remote, branch) {
+            hashes.insert(
+                "remote_head".to_owned(),
+                observed.unwrap_or_else(|| "absent".to_owned()),
+            );
+        }
+    }
     hashes
 }
 
@@ -1504,6 +1907,10 @@ fn build_operation_record(
             worktree: target.worktree.clone(),
             actual_head: target.actual_head.clone(),
             recorded_head: target.recorded_head.clone(),
+            head_source: target.head_source,
+            remote_name: target.remote_name.clone(),
+            remote_head: target.remote_head.clone(),
+            remote_mode: snapshot.authorization.remote_mode,
             pr_numbers: target.pr_numbers.clone(),
             pr_state: target.pr_state.clone(),
             pr_head: target.pr_head.clone(),
@@ -1665,6 +2072,30 @@ pub(crate) async fn apply_with_probe(
                 }
             }
         }
+        let remote_already_deleted =
+            journal_has(&existing_events, "remote_deleted", Some(&target.id));
+        if !remote_already_deleted {
+            if let (Some(branch), Some(remote), Some(expected)) = (
+                target.branch.as_deref(),
+                target.remote_name.as_deref(),
+                target.remote_head.as_deref(),
+            ) {
+                if remote_is_configured(project_dir, remote) {
+                    let observed = remote_branch_sha(project_dir, remote, branch)
+                        .with_context(|| format!("re-inspect remote branch {remote}/{branch}"))?;
+                    if observed.as_deref() != Some(expected) {
+                        bail!(
+                            "remote branch {remote}/{branch} head changed from the authorized {expected} to {}; refusing",
+                            observed.as_deref().unwrap_or("absent")
+                        );
+                    }
+                } else {
+                    bail!(
+                        "remote {remote} is no longer configured; cannot revalidate the authorized head {expected}"
+                    );
+                }
+            }
+        }
         let current_events = read_journal(project_dir, &operation_id)?;
         if !journal_has(&current_events, "archived", Some(&target.id)) {
             let hashes = archive_target_records(project_dir, &operation_id, target)?;
@@ -1708,6 +2139,60 @@ pub(crate) async fn apply_with_probe(
                 bail!(
                     "backup ref {reference} no longer proves the authorized head for {}",
                     target.id
+                );
+            }
+        }
+        if snapshot.authorization.remote_mode == RemoteMode::DeleteRemote {
+            let current_events = read_journal(project_dir, &operation_id)?;
+            let branch = target
+                .branch
+                .as_deref()
+                .context("target has no branch for remote deletion")?;
+            let remote = target
+                .remote_name
+                .as_deref()
+                .context("target has no remote for remote deletion")?;
+            if !journal_has(&current_events, "remote_deleted", Some(&target.id)) {
+                if let Some(expected) = target.remote_head.as_deref() {
+                    if !remote_is_configured(project_dir, remote) {
+                        bail!(
+                            "cannot delete {remote}/{branch}: the remote is no longer configured"
+                        );
+                    }
+                    let observed = remote_branch_sha(project_dir, remote, branch)?;
+                    if observed.as_deref() != Some(expected) {
+                        bail!(
+                            "remote branch {remote}/{branch} head changed from the authorized {expected} to {}; refusing to delete",
+                            observed.as_deref().unwrap_or("absent")
+                        );
+                    }
+                    delete_remote_branch_with_lease(project_dir, remote, branch, expected)?;
+                    let after = remote_branch_sha(project_dir, remote, branch)?;
+                    if after.is_some() {
+                        bail!(
+                            "remote branch {remote}/{branch} still exists after its leased deletion"
+                        );
+                    }
+                }
+                append_journal(
+                    project_dir,
+                    &operation_id,
+                    "remote_deleted",
+                    Some(&target.id),
+                    Some(match target.remote_head.as_deref() {
+                        Some(expected) => {
+                            format!("deleted {remote}/{branch} with lease {expected}")
+                        }
+                        None => "no remote ref was recorded for this target".to_owned(),
+                    }),
+                    None,
+                )?;
+            } else if target.remote_head.is_some()
+                && remote_is_configured(project_dir, remote)
+                && remote_branch_sha(project_dir, remote, branch)?.is_some()
+            {
+                bail!(
+                    "remote branch {remote}/{branch} reappeared after its deletion was journaled"
                 );
             }
         }
@@ -1824,9 +2309,9 @@ pub(crate) async fn apply_with_probe(
 }
 
 /// True when a completed cleanup operation retired this exact branch and its
-/// backup ref still proves the preserved actual head. The caller must also
-/// check that the worktree and any remote ref are still absent; this function
-/// itself only proves the local branch is gone and the backup ref is intact.
+/// backup ref still proves the preserved actual head. The caller must still
+/// evaluate the remote ref; `cleanup_retirement_honored` is the single
+/// decision that compares the recorded remote head or requires absence.
 pub(crate) fn cleanup_retirement(project_dir: &Path, branch: &str) -> Result<Option<Retirement>> {
     let root = cleanup_root(project_dir);
     let entries = match std::fs::read_dir(&root) {
@@ -1876,9 +2361,56 @@ pub(crate) fn cleanup_retirement(project_dir: &Path, branch: &str) -> Result<Opt
             operation_id,
             actual_head: actual.to_owned(),
             backup_ref: reference.to_owned(),
+            remote_mode: target.remote_mode,
+            remote_name: target.remote_name.clone(),
+            // Older operation records (for example the live f49e operation)
+            // predate the explicit remote-head field. Their recorded preserved
+            // head is the only head the operation proved; a retained remote may
+            // be honored only while it still equals that exact head.
+            remote_head: target
+                .remote_head
+                .clone()
+                .or_else(|| Some(actual.to_owned())),
         }));
     }
     Ok(None)
+}
+
+/// Decide whether a completed retirement may still suppress a branch at the
+/// recreate gates. PRESERVE-REMOTE is honored when the retained remote still
+/// names the exact head the operation recorded (or the remote is now absent).
+/// DELETE-REMOTE is honored only when the remote ref is proven absent. A
+/// changed or unreadable remote falls back to the normal gates.
+pub(crate) fn cleanup_retirement_honored(
+    project_dir: &Path,
+    branch: &str,
+) -> Result<Option<Retirement>> {
+    let Some(retirement) = cleanup_retirement(project_dir, branch)? else {
+        return Ok(None);
+    };
+    let remote = retirement
+        .remote_name
+        .clone()
+        .unwrap_or_else(|| recreate_remote_name(project_dir));
+    if !remote_is_configured(project_dir, &remote) {
+        return Ok(Some(retirement));
+    }
+    match retirement.remote_mode {
+        RemoteMode::DeleteRemote => match remote_branch_sha(project_dir, &remote, branch) {
+            Ok(None) => Ok(Some(retirement)),
+            _ => Ok(None),
+        },
+        RemoteMode::PreserveRemote => match remote_branch_sha(project_dir, &remote, branch) {
+            Ok(None) => Ok(Some(retirement)),
+            Ok(Some(remote_head))
+                if retirement.remote_head.as_deref() == Some(remote_head.as_str()) =>
+            {
+                Ok(Some(retirement))
+            }
+            Ok(Some(_)) => Ok(None),
+            Err(_) => Ok(None),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -2048,6 +2580,14 @@ mod tests {
     }
 
     fn authorize(inventory: &CleanupInventory, ids: &[&str]) -> CleanupAuthorization {
+        authorize_with_mode(inventory, ids, RemoteMode::PreserveRemote)
+    }
+
+    fn authorize_with_mode(
+        inventory: &CleanupInventory,
+        ids: &[&str],
+        remote_mode: RemoteMode,
+    ) -> CleanupAuthorization {
         let targets = ids
             .iter()
             .map(|id| {
@@ -2066,6 +2606,7 @@ mod tests {
             schema_version: CLEANUP_SCHEMA_VERSION,
             inventory_fingerprint: inventory.fingerprint.clone(),
             reason: "operator requested fresh-plan cleanup".to_owned(),
+            remote_mode,
             targets,
         }
     }
@@ -2208,6 +2749,7 @@ mod tests {
             schema_version: CLEANUP_SCHEMA_VERSION,
             inventory_fingerprint: inventory.fingerprint.clone(),
             reason: "operator requested fresh-plan cleanup".to_owned(),
+            remote_mode: RemoteMode::PreserveRemote,
             targets: vec![AuthorizedTarget {
                 id: "main.leaf".to_owned(),
                 evidence_sha256: target(&inventory, "leaf:main.leaf").evidence_sha256.clone(),
@@ -2937,6 +3479,10 @@ mod tests {
             worktree: None,
             actual_head: None,
             recorded_head: None,
+            head_source: HeadSource::Local,
+            remote_name: None,
+            remote_head: None,
+            retired_by: None,
             pr_numbers: Vec::new(),
             pr_state: None,
             pr_head: None,
@@ -3227,23 +3773,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fresh_cleanup_retirement_leaf_skip_requires_remote_ref_absent() {
+    async fn fresh_cleanup_retirement_leaf_preserves_unchanged_remote_and_gates_a_moved_head() {
         let fixture = leaf_fixture(None, true);
         add_origin_with_branch(&fixture.project, fixture._temp.path(), "main.leaf");
-        complete_leaf_cleanup(&fixture).await;
+        let (_authorization, operation_id) = complete_leaf_cleanup(&fixture).await;
+        let target = leaf_retirement_record(&fixture, &operation_id);
+        let recorded_remote = target.remote_head.clone().unwrap();
+        assert_eq!(recorded_remote, fixture.actual_head);
 
-        assert!(cleanup_retirement(&fixture.project, "main.leaf")
+        assert!(cleanup_retirement_honored(&fixture.project, "main.leaf")
             .unwrap()
             .is_some());
         assert!(
             recreate_plan(&fixture.project)
                 .await
                 .leaf_branches
-                .iter()
-                .any(|branch| branch.branch == "main.leaf"),
-            "a surviving remote ref is never retired"
+                .is_empty(),
+            "a retained remote at the operation's recorded head is retired"
         );
 
+        // A retained remote that now points somewhere else is not the head the
+        // operation preserved; retirement no longer applies.
+        let main_head = run_git(&fixture.project, &["rev-parse", "refs/heads/main"]);
+        run_git(
+            &fixture.project,
+            &[
+                "push",
+                "-q",
+                "--force",
+                "origin",
+                &format!("{main_head}:refs/heads/main.leaf"),
+            ],
+        );
+        assert!(cleanup_retirement_honored(&fixture.project, "main.leaf")
+            .unwrap()
+            .is_none());
+        assert!(
+            recreate_plan(&fixture.project)
+                .await
+                .leaf_branches
+                .iter()
+                .any(|branch| branch.branch == "main.leaf"),
+            "a moved remote head must gate the branch again"
+        );
+
+        // Restoring the recorded head retires it again; deleting the remote is
+        // equally proof, because the preserved head remains in the backup ref.
+        run_git(
+            &fixture.project,
+            &[
+                "push",
+                "-q",
+                "--force",
+                "origin",
+                &format!("{recorded_remote}:refs/heads/main.leaf"),
+            ],
+        );
+        assert!(recreate_plan(&fixture.project)
+            .await
+            .leaf_branches
+            .is_empty());
         run_git(
             &fixture.project,
             &["push", "-q", "origin", ":refs/heads/main.leaf"],
@@ -3255,31 +3844,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fresh_cleanup_retirement_publication_skip_requires_remote_ref_absent() {
+    async fn fresh_cleanup_retirement_publication_preserves_unchanged_remote_and_gates_a_moved_head(
+    ) {
         let fixture = leaf_fixture(None, true);
         add_origin_with_branch(&fixture.project, fixture._temp.path(), "main.leaf");
         let (_authorization, operation_id) = complete_leaf_cleanup(&fixture).await;
+        let target = leaf_retirement_record(&fixture, &operation_id);
+        let recorded_remote = target.remote_head.clone().unwrap();
 
-        assert!(
-            recreate_plan(&fixture.project)
-                .await
-                .prs_to_remove
-                .contains(&44),
-            "a surviving remote ref must not retire the publication record"
+        assert!(recreate_plan(&fixture.project)
+            .await
+            .prs_to_remove
+            .is_empty());
+
+        let main_head = run_git(&fixture.project, &["rev-parse", "refs/heads/main"]);
+        run_git(
+            &fixture.project,
+            &[
+                "push",
+                "-q",
+                "--force",
+                "origin",
+                &format!("{main_head}:refs/heads/main.leaf"),
+            ],
         );
+        assert!(recreate_plan(&fixture.project)
+            .await
+            .prs_to_remove
+            .contains(&44));
 
         run_git(
             &fixture.project,
-            &["push", "-q", "origin", ":refs/heads/main.leaf"],
+            &[
+                "push",
+                "-q",
+                "--force",
+                "origin",
+                &format!("{recorded_remote}:refs/heads/main.leaf"),
+            ],
         );
         assert!(recreate_plan(&fixture.project)
             .await
             .prs_to_remove
             .is_empty());
 
-        // With the remote gone, the backup ref is the remaining retirement
-        // proof; removing it re-gates the publication record.
-        let target = leaf_retirement_record(&fixture, &operation_id);
+        // Removing the backup ref destroys the remaining retirement proof.
         run_git(
             &fixture.project,
             &["update-ref", "-d", &target.backup_ref.clone().unwrap()],
@@ -3291,7 +3900,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fresh_cleanup_retirement_ordered_skip_requires_remote_ref_absent() {
+    async fn fresh_cleanup_retirement_ordered_preserves_unchanged_remote_and_gates_a_moved_head() {
         let (temp, project) = ordered_fixture("running");
         write_ordered_identity(&project);
         add_origin_with_branch(&project, temp.path(), "main.stage");
@@ -3303,21 +3912,316 @@ mod tests {
         apply_with_probe(&project, &Config::default(), &authorization, &probe)
             .await
             .unwrap();
+        let operation_id = operation_id_from_authorization(&authorization).unwrap();
+        let record = read_operation_record(&project, &operation_id)
+            .unwrap()
+            .unwrap();
+        let target = record
+            .targets
+            .iter()
+            .find(|target| target.id == "ordered:main.stage")
+            .unwrap();
+        let recorded_remote = target.remote_head.clone().unwrap();
 
+        assert!(recreate_plan(&project).await.ordered_branches.is_empty());
+
+        run_git(&project, &["checkout", "-q", "main"]);
+        std::fs::write(project.join("moved.txt"), "moved\n").unwrap();
+        run_git(&project, &["add", "moved.txt"]);
+        run_git(&project, &["commit", "-q", "-m", "move main"]);
+        let main_head = run_git(&project, &["rev-parse", "refs/heads/main"]);
+        run_git(
+            &project,
+            &[
+                "push",
+                "-q",
+                "--force",
+                "origin",
+                &format!("{main_head}:refs/heads/main.stage"),
+            ],
+        );
         assert!(
             recreate_plan(&project)
                 .await
                 .ordered_branches
                 .iter()
                 .any(|branch| branch.spec.branch == "main.stage"),
-            "a surviving remote ref is never retired"
+            "a moved remote head must gate the ordered branch again"
         );
 
         run_git(
             &project,
-            &["push", "-q", "origin", ":refs/heads/main.stage"],
+            &[
+                "push",
+                "-q",
+                "--force",
+                "origin",
+                &format!("{recorded_remote}:refs/heads/main.stage"),
+            ],
         );
         assert!(recreate_plan(&project).await.ordered_branches.is_empty());
+    }
+
+    fn make_remote_only(fixture: &LeafFixture) {
+        let worktree = fixture.worktree.display().to_string();
+        run_git(
+            &fixture.project,
+            &["worktree", "remove", "--force", &worktree],
+        );
+        run_git(&fixture.project, &["branch", "-D", "main.leaf"]);
+        let agent_dir = fixture.project.join(".exo/agents/leaf");
+        if agent_dir.exists() {
+            std::fs::remove_dir_all(agent_dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn fresh_cleanup_remote_only_leaf_preserves_the_fetched_head_and_retains_the_remote() {
+        let fixture = leaf_fixture(None, false);
+        add_origin_with_branch(&fixture.project, fixture._temp.path(), "main.leaf");
+        make_remote_only(&fixture);
+        let probe = pr_probe(44, PrState::Closed, Some(&fixture.actual_head));
+        let inventory = build_inventory_with_probe(&fixture.project, &Config::default(), &probe)
+            .await
+            .unwrap();
+        let target = inventory
+            .targets
+            .iter()
+            .find(|target| target.branch.as_deref() == Some("main.leaf") && target.cleanable)
+            .unwrap_or_else(|| panic!("no cleanable remote-only target: {inventory:#?}"));
+        assert_eq!(target.head_source, HeadSource::Remote);
+        assert_eq!(
+            target.actual_head.as_deref(),
+            Some(fixture.actual_head.as_str())
+        );
+        assert_eq!(
+            target.remote_head.as_deref(),
+            Some(fixture.actual_head.as_str())
+        );
+        let id = target.id.clone();
+        let authorization = authorize(&inventory, &[id.as_str()]);
+        apply_with_probe(&fixture.project, &Config::default(), &authorization, &probe)
+            .await
+            .unwrap();
+        let operation_id = operation_id_from_authorization(&authorization).unwrap();
+        let backup = format!("refs/exo-cleanup/{operation_id}/main.leaf");
+        assert_eq!(
+            run_git(&fixture.project, &["rev-parse", &backup]),
+            fixture.actual_head
+        );
+        assert!(git_object_exists(&fixture.project, &fixture.actual_head));
+        assert_eq!(
+            remote_branch_sha(&fixture.project, "origin", "main.leaf").unwrap(),
+            Some(fixture.actual_head.clone()),
+            "PRESERVE-REMOTE never deletes the remote ref"
+        );
+        assert!(recreate_plan(&fixture.project)
+            .await
+            .leaf_branches
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn fresh_cleanup_delete_remote_requires_the_opt_in_and_deletes_only_the_exact_ref() {
+        let fixture = leaf_fixture(None, false);
+        add_origin_with_branch(&fixture.project, fixture._temp.path(), "main.leaf");
+        make_remote_only(&fixture);
+        let probe = pr_probe(44, PrState::Closed, Some(&fixture.actual_head));
+        let inventory = build_inventory_with_probe(&fixture.project, &Config::default(), &probe)
+            .await
+            .unwrap();
+        let target = inventory
+            .targets
+            .iter()
+            .find(|target| target.branch.as_deref() == Some("main.leaf") && target.cleanable)
+            .unwrap();
+        let id = target.id.clone();
+
+        // Default mode leaves the remote untouched.
+        let preserve = authorize(&inventory, &[id.as_str()]);
+        apply_with_probe(&fixture.project, &Config::default(), &preserve, &probe)
+            .await
+            .unwrap();
+        assert_eq!(
+            remote_branch_sha(&fixture.project, "origin", "main.leaf").unwrap(),
+            Some(fixture.actual_head.clone())
+        );
+
+        // The separate opt-in deletes exactly that verified ref. A second
+        // fixture proves the delete path because the first operation retired
+        // the target.
+        let second = leaf_fixture(None, false);
+        add_origin_with_branch(&second.project, second._temp.path(), "main.leaf");
+        make_remote_only(&second);
+        let inventory = build_inventory_with_probe(&second.project, &Config::default(), &probe)
+            .await
+            .unwrap();
+        let target = inventory
+            .targets
+            .iter()
+            .find(|target| target.branch.as_deref() == Some("main.leaf") && target.cleanable)
+            .unwrap();
+        let id = target.id.clone();
+        let delete = authorize_with_mode(&inventory, &[id.as_str()], RemoteMode::DeleteRemote);
+        apply_with_probe(&second.project, &Config::default(), &delete, &probe)
+            .await
+            .unwrap();
+        assert_eq!(
+            remote_branch_sha(&second.project, "origin", "main.leaf").unwrap(),
+            None,
+            "DELETE-REMOTE removes the exact authorized remote ref"
+        );
+        let operation_id = operation_id_from_authorization(&delete).unwrap();
+        let backup = format!("refs/exo-cleanup/{operation_id}/main.leaf");
+        assert_eq!(
+            run_git(&second.project, &["rev-parse", &backup]),
+            second.actual_head
+        );
+        assert_eq!(
+            remote_branch_sha(&second.project, "origin", "main")
+                .unwrap()
+                .is_some(),
+            true,
+            "unrelated remote refs are untouched"
+        );
+        assert!(recreate_plan(&second.project)
+            .await
+            .leaf_branches
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn fresh_cleanup_delete_remote_refuses_a_remote_head_that_moved_after_inventory() {
+        let fixture = leaf_fixture(None, false);
+        add_origin_with_branch(&fixture.project, fixture._temp.path(), "main.leaf");
+        make_remote_only(&fixture);
+        let probe = pr_probe(44, PrState::Closed, Some(&fixture.actual_head));
+        let inventory = build_inventory_with_probe(&fixture.project, &Config::default(), &probe)
+            .await
+            .unwrap();
+        let target = inventory
+            .targets
+            .iter()
+            .find(|target| target.branch.as_deref() == Some("main.leaf") && target.cleanable)
+            .unwrap();
+        let authorization =
+            authorize_with_mode(&inventory, &[target.id.as_str()], RemoteMode::DeleteRemote);
+
+        let main_head = run_git(&fixture.project, &["rev-parse", "refs/heads/main"]);
+        run_git(
+            &fixture.project,
+            &[
+                "push",
+                "-q",
+                "--force",
+                "origin",
+                &format!("{main_head}:refs/heads/main.leaf"),
+            ],
+        );
+        let error = apply_with_probe(&fixture.project, &Config::default(), &authorization, &probe)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("changed")
+                || error.to_string().contains("inventory fingerprint changed"),
+            "{error}"
+        );
+        assert!(remote_branch_sha(&fixture.project, "origin", "main.leaf")
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn fresh_cleanup_remote_only_backup_ref_requires_the_object_to_exist() {
+        let fixture = leaf_fixture(None, false);
+        add_origin_with_branch(&fixture.project, fixture._temp.path(), "main.leaf");
+        make_remote_only(&fixture);
+        let probe = pr_probe(44, PrState::Closed, Some(&fixture.actual_head));
+        let inventory = build_inventory_with_probe(&fixture.project, &Config::default(), &probe)
+            .await
+            .unwrap();
+        let target = inventory
+            .targets
+            .iter()
+            .find(|target| target.branch.as_deref() == Some("main.leaf") && target.cleanable)
+            .unwrap();
+        let authorization = authorize(&inventory, &[target.id.as_str()]);
+        let operation_id = operation_id_from_authorization(&authorization).unwrap();
+        let backup = format!("refs/exo-cleanup/{operation_id}/main.leaf");
+        run_git(
+            &fixture.project,
+            &["update-ref", &backup, &fixture.actual_head],
+        );
+        // Drop the loose object the ref names. The ref still resolves, but the
+        // object is gone, so an unverified backup must never be accepted.
+        let object = fixture.actual_head.clone();
+        let object_path = fixture
+            .project
+            .join(".git/objects")
+            .join(&object[..2])
+            .join(&object[2..]);
+        let existed = object_path.exists();
+        if existed {
+            let copy = std::fs::read(&object_path).unwrap();
+            std::fs::remove_file(&object_path).unwrap();
+            let result =
+                apply_with_probe(&fixture.project, &Config::default(), &authorization, &probe)
+                    .await;
+            std::fs::create_dir_all(object_path.parent().unwrap()).unwrap();
+            std::fs::write(&object_path, copy).unwrap();
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains("not present"),
+                "an unverifiable backup object must refuse: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fresh_cleanup_old_operation_record_uses_the_preserved_head_as_remote_proof() {
+        let fixture = leaf_fixture(None, true);
+        add_origin_with_branch(&fixture.project, fixture._temp.path(), "main.leaf");
+        let (_authorization, operation_id) = complete_leaf_cleanup(&fixture).await;
+        // A record written before #1611 has no remote_head/remote_mode/
+        // head_source fields. Its preserved head is the only proof it recorded.
+        let path = operation_record_path(&fixture.project, &operation_id);
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for target in document["targets"].as_array_mut().unwrap() {
+            target.as_object_mut().unwrap().remove("remote_head");
+            target.as_object_mut().unwrap().remove("remote_mode");
+            target.as_object_mut().unwrap().remove("head_source");
+            target.as_object_mut().unwrap().remove("remote_name");
+        }
+        write_atomic(&path, &serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+
+        assert!(cleanup_retirement_honored(&fixture.project, "main.leaf")
+            .unwrap()
+            .is_some());
+        assert!(recreate_plan(&fixture.project)
+            .await
+            .leaf_branches
+            .is_empty());
+
+        let main_head = run_git(&fixture.project, &["rev-parse", "refs/heads/main"]);
+        run_git(
+            &fixture.project,
+            &[
+                "push",
+                "-q",
+                "--force",
+                "origin",
+                &format!("{main_head}:refs/heads/main.leaf"),
+            ],
+        );
+        assert!(cleanup_retirement_honored(&fixture.project, "main.leaf")
+            .unwrap()
+            .is_none());
+        assert!(recreate_plan(&fixture.project)
+            .await
+            .leaf_branches
+            .iter()
+            .any(|branch| branch.branch == "main.leaf"));
     }
 
     #[tokio::test]

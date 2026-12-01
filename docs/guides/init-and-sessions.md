@@ -68,8 +68,16 @@ an invocation file alone:
   second one.
 
 An old invocation record with no recorded PID/start time is unprovable, never
-dead, and keeps its gate. Recreate still refuses (or, for a live server, stops
-it first and refuses if it cannot) when:
+dead, and keeps its gate unless one structural fact proves no live controller
+holds the run: the shipped controller holds
+`.exo/tl-loop/controller-lifecycle.lock` for its whole run, so a lock that
+exists, records a prior owner, and is exclusively acquirable right now is
+positive proof. The collector also records tmux absence, the server-socket
+state, and a `/proc` scan for project controller processes in an immutable
+`.exo/tl-loop/invocation-evidence/<agent>-<invocation>.json` record. A scan
+that finds nothing is evidence, not proof. Without the structural lock proof the
+invocation stays gated and the message names what evidence is missing and how to
+supply it. Recreate still refuses when:
 
 - an invocation for a slice that is not durably `skipped` is live or cannot be
   proven stale (including an inaccessible tmux socket or an unreadable
@@ -106,43 +114,76 @@ exomonad cleanup apply \
   --inventory-fingerprint <fingerprint> \
   --target leaf:main.leaf \
   --reason "operator: retire the #811 residue"
+
+# Separate opt-in for deleting the named targets' verified remote refs.
+exomonad cleanup apply ... --delete-remote --target remote:main.leaf
 ```
 
 The inventory derives its candidate list and gates from the same
 `build_recreate_plan` observation code recreate uses. It records every actual
-worktree, local branch ref and head, recorded run-checkpoint status,
-publication/PR record with recorded and actual head, the #1608 invocation
-classification, and identity presence. Each candidate has a stable id
-(`ordered:<branch>`, `leaf:<branch>`, `worktree:<path>`, `branch:<ref>`), its
-blocking reasons, and an evidence hash; the whole inventory has one
-fingerprint. Worktrees and branches that no recorded run or publication owns are
-listed but never cleanable.
+worktree, local branch ref and head, remote branch head, recorded run-checkpoint
+status, publication/PR record with recorded and actual head, the #1608
+invocation classification, and identity presence. Each candidate has a stable id
+(`ordered:<branch>`, `leaf:<branch>`, `worktree:<path>`, `branch:<ref>`,
+`remote:<branch>`, `retired:<branch>`), its blocking reasons, and an evidence
+hash; the whole inventory has one fingerprint. A branch that survives only on
+the remote is a `remote:<branch>` target whose actual head is the remote head.
+A branch a completed operation already retired is a `retired:<branch>` target
+that names its operation instead of looking like fresh residue. Worktrees and
+branches that no recorded run or publication owns are listed but never
+cleanable.
 
 `apply` re-inventories under the init lifecycle lock. It refuses, changing
 nothing, when the inventory fingerprint or any named target's evidence hash
-changed, when a target is unknown, or when any target is not cleanable. It
-never acts on an unnamed target. For each named target it copies the
-invocation, identity, publication, and PR observation records into an immutable
-operation directory under `.exo/tl-loop/fresh-cleanup/<operation>/`, writes
+(including the exact remote head) changed, when a target is unknown, or when
+any target is not cleanable. It never acts on an unnamed target. For each named
+target it copies the invocation, identity, publication, and PR observation
+records into an immutable operation directory under
+`.exo/tl-loop/fresh-cleanup/<operation>/`, writes
 `refs/exo-cleanup/<operation>/<branch>` at the actual head so unique commits
 remain recoverable, journals before/after hashes, and only then removes the
-worktree and local branch ref. It never deletes a remote branch, rewrites an
-invocation or identity record, or creates an identity. A completed operation
-retires the exact branch through that journal; recreate ignores the retired
-branch only while the backup ref still proves the preserved head, the operation
-archive directory still exists, and the worktree, local branch, and remote ref
-are all gone. Any missing proof falls back to the normal gates.
-Whether an explicit authorization may override a gate is decided by a closed
-gate kind (missing identity, head drift, publication evidence, live invocation,
-worktree shape, dirty, or unclassified), never by the human-readable gate text,
-which is display and audit evidence only. An unclassified gate is never
-overridable.
+worktree and local branch ref. A remote-only head is fetched first and both the
+fetched head and the local object are verified before the backup ref is
+written; a failed or changed fetch refuses. It never rewrites an invocation or
+identity record, or creates an identity.
+
+The default PRESERVE-REMOTE mode never deletes a remote branch and records the
+exact remote head in the operation. DELETE-REMOTE requires both the separate
+`--delete-remote` opt-in and the exact target ids; it deletes only a remote ref
+whose current head still equals the authorized head, using a
+`--force-with-lease` compare-and-set, so a head that moved refuses. A completed
+operation retires the exact branch through its journal while the backup ref
+still proves the preserved head and the operation archive directory still
+exists. PRESERVE-REMOTE is honored even though the remote still exists, but only
+while that remote still points at the head the operation recorded; a moved
+remote head un-retires the branch and gates. DELETE-REMOTE is honored only when
+the remote ref is proven absent. An operation record written before #1611 has
+no separate remote-head field; its preserved head is treated as the recorded
+remote head, so the retained remote retires the branch only while it equals that
+exact head. Any missing proof falls back to the normal
+gates. Whether an explicit authorization may override a gate is decided by a
+closed gate kind (missing identity, head drift, publication evidence, live
+invocation, worktree shape, dirty, or unclassified), never by the
+human-readable gate text, which is display and audit evidence only. An
+unclassified gate is never overridable.
+
+A legacy ordered invocation with no recorded process identity is evidence-only.
+The collector records the tmux absence, server-socket state, a `/proc` scan for
+project controller processes, and the shipped controller's
+`.exo/tl-loop/controller-lifecycle.lock` state under
+`.exo/tl-loop/invocation-evidence/<agent>-<invocation>.json` using the same
+immutable hard-link discipline as the #1608 recovery record. Only an
+exclusively acquirable, previously-owned controller lifecycle lock is
+structural proof that no live controller holds the run; finding no process by a
+plain scan is not proof. Without that proof the invocation stays gated and the
+message names the missing evidence and how to supply it. A destructive attempt
+records the evidence even when it refuses; a dry run writes nothing.
 
 The command still refuses a live or unprovable invocation (only the #1608
-positive proof makes it stale), a live or unknown worker/pane, a live project
-server socket, a dirty worktree, an open PR, a protected PR, an inaccessible
-Forgejo/PR lookup for a target that needs PR state, and `main`/the default
-branch. A closed or merged
+positive proof, or #1611's structural controller-lock proof, makes it stale), a
+live or unknown worker/pane, a live project server socket, a dirty worktree, an
+open PR, a protected PR, an inaccessible Forgejo/PR lookup for a target that
+needs PR state, and `main`/the default branch. A closed or merged
 PR with a drifted head is accepted only when the exact target is authorized;
 the operation record then carries both the recorded and actual heads and the
 backup ref preserves the actual head. A missing identity is accepted only when
@@ -150,9 +191,10 @@ the exact target is named, and the operation record states `no durable identity`
 Rerunning the same authorization resumes an interrupted operation without
 double-archiving or double-removing; a different authorization against a
 half-done operation refuses, and the lifecycle lock excludes concurrent apply.
-The compiled disposable actual-init acceptance that proves a fresh run with no
-replay and no duplicate effects is tracked separately (#1610); the tests here
-are plan/function level.
+The compiled disposable actual-init acceptance is `just e2e-remote-retirement`
+(`REMOTERETIRE-1..7`): the production-shaped post-cleanup state, PRESERVE-REMOTE
+to one fresh plan with no replay, separately authorized DELETE-REMOTE, negatives,
+crash resume/concurrency, and the legacy no-PID gate.
 
 Recreate archives (`root.invalid-*`) and operator repair snapshots under
 `.exo/tl-loop/repair-backups/<snapshot>/` are diagnostic evidence. The

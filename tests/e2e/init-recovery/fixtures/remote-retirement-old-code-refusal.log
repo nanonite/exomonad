@@ -1,0 +1,50 @@
+2026-12-01T03:46:46.624496Z  INFO exomonad::init: Validated ExoMonad runtime compatibility server_build="ded35037283aacd69fdba4b44e3d2abde36e3a34" controller_build="ded35037283aacd69fdba4b44e3d2abde36e3a34" protocol_version=1 publication_registry_schema=2 plan_compatibility_version=2
+ExoMonad --recreate destruction plan:
+Worktrees:
+  /home/goya/.cache/exomonad-e2e/init-recovery.kguc0bc5/remote-retirement/oldcode/repo/.exo/worktrees/stage
+PRs to close:
+  (none)
+Publication records to remove:
+  #46
+  #811
+  #812
+Ordered controller branches:
+  main.arch -> preserve [GATE: ordered branch base or unique commits cannot be verified] (parent=main, identity=missing, worktree=absent, unique_commits=unknown, publication=#46)
+  main.stage -> preserve [GATE: live ordered controller invocation inv-stage has no recorded process identity (pid/start ticks absent); liveness is unprovable] (parent=main, identity=matching, worktree=present, unique_commits=0, publication=none, invocation=live ordered controller invocation inv-stage has no recorded process identity (pid/start ticks absent); liveness is unprovable)
+Issue-owned leaf branches:
+  main.leaf-cleaned -> preserve [GATE: remote branch head does not match the recorded publication head] (pr=#812, head=ccfd744baaaff7e4f31c18d47399bad420c4f904, local_head=absent, remote=origin/main.leaf-cleaned, remote_head=9305422103e834d150aaa745afc50b18eba12134, worktree=none, dirty=false, protected=false)
+  main.leaf-remote -> preserve [GATE: durable leaf identity is missing] (pr=#811, head=1aded3b88a88e31eead2955d41fbfc606ddb79f0, local_head=absent, remote=origin/main.leaf-remote, remote_head=1aded3b88a88e31eead2955d41fbfc606ddb79f0, worktree=none, dirty=false, protected=false)
+Protected PRs:
+  (none)
+2026-12-01T03:46:46.718343Z  INFO exomonad::init: Validated ExoMonad runtime compatibility server_build="ded35037283aacd69fdba4b44e3d2abde36e3a34" controller_build="ded35037283aacd69fdba4b44e3d2abde36e3a34" protocol_version=1 publication_registry_schema=2 plan_compatibility_version=2
+ExoMonad --recreate destruction plan:
+Worktrees:
+  /home/goya/.cache/exomonad-e2e/init-recovery.kguc0bc5/remote-retirement/oldcode/repo/.exo/worktrees/stage
+PRs to close:
+  (none)
+Publication records to remove:
+  #46
+  #811
+  #812
+Ordered controller branches:
+  main.arch -> preserve [GATE: ordered branch base or unique commits cannot be verified] (parent=main, identity=missing, worktree=absent, unique_commits=unknown, publication=#46)
+  main.stage -> preserve [GATE: live ordered controller invocation inv-stage has no recorded process identity (pid/start ticks absent); liveness is unprovable] (parent=main, identity=matching, worktree=present, unique_commits=0, publication=none, invocation=live ordered controller invocation inv-stage has no recorded process identity (pid/start ticks absent); liveness is unprovable)
+Issue-owned leaf branches:
+  main.leaf-cleaned -> preserve [GATE: remote branch head does not match the recorded publication head] (pr=#812, head=ccfd744baaaff7e4f31c18d47399bad420c4f904, local_head=absent, remote=origin/main.leaf-cleaned, remote_head=9305422103e834d150aaa745afc50b18eba12134, worktree=none, dirty=false, protected=false)
+  main.leaf-remote -> preserve [GATE: durable leaf identity is missing] (pr=#811, head=1aded3b88a88e31eead2955d41fbfc606ddb79f0, local_head=absent, remote=origin/main.leaf-remote, remote_head=1aded3b88a88e31eead2955d41fbfc606ddb79f0, worktree=none, dirty=false, protected=false)
+Protected PRs:
+  (none)
+2026-12-01T03:46:46.829466Z ERROR exomonad: exomonad init failed: refusing --recreate: branch cleanup is gated:
+  main.arch: ordered branch base or unique commits cannot be verified
+  main.stage: live ordered controller invocation inv-stage has no recorded process identity (pid/start ticks absent); liveness is unprovable
+  main.leaf-cleaned: remote branch head does not match the recorded publication head
+  main.leaf-remote: durable leaf identity is missing error=refusing --recreate: branch cleanup is gated:
+  main.arch: ordered branch base or unique commits cannot be verified
+  main.stage: live ordered controller invocation inv-stage has no recorded process identity (pid/start ticks absent); liveness is unprovable
+  main.leaf-cleaned: remote branch head does not match the recorded publication head
+  main.leaf-remote: durable leaf identity is missing
+Error: refusing --recreate: branch cleanup is gated:
+  main.arch: ordered branch base or unique commits cannot be verified
+  main.stage: live ordered controller invocation inv-stage has no recorded process identity (pid/start ticks absent); liveness is unprovable
+  main.leaf-cleaned: remote branch head does not match the recorded publication head
+  main.leaf-remote: durable leaf identity is missing

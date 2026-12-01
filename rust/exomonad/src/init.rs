@@ -1,6 +1,7 @@
 use crate::stale_invocation::{
-    append_stale_invocation_recovery, append_stale_invocation_recovery_as,
-    classify_live_invocation, InvocationLiveness, LivenessProbe, StaleInvocationEvidence,
+    append_legacy_invocation_evidence, append_stale_invocation_recovery,
+    append_stale_invocation_recovery_as, classify_live_invocation, InvocationLiveness,
+    LegacyInvocationEvidence, LivenessProbe, StaleInvocationEvidence,
 };
 use crate::{clean, opencode_models, uds_client};
 use anyhow::{anyhow, Context, Result};
@@ -214,6 +215,10 @@ struct OrderedBranchObservation {
     /// Proven-stale evidence, appended once as an audited recovery record on
     /// the destructive path.
     stale_invocation: Option<StaleInvocationEvidence>,
+    /// Collected evidence for a legacy invocation with no process identity.
+    /// It is audited on the destructive path whether it proves staleness or
+    /// keeps the gate.
+    legacy_invocation_evidence: Option<LegacyInvocationEvidence>,
     durable_slice: DurableSliceState,
     unique_commits: Option<u64>,
     publications: Vec<u64>,
@@ -977,8 +982,7 @@ async fn inspect_ordered_branch(
     // ref still proves the preserved head and the branch and worktree are
     // still gone; anything that reappeared falls back to the normal gates.
     if !spec.worktree.exists()
-        && fresh_cleanup::cleanup_retirement(project_dir, &spec.branch)?.is_some()
-        && remote_branch_proven_absent(project_dir, &spec.branch)
+        && fresh_cleanup::cleanup_retirement_honored(project_dir, &spec.branch)?.is_some()
     {
         return Ok(None);
     }
@@ -1016,12 +1020,15 @@ async fn inspect_ordered_branch(
     let mut live_invocation = invocation.as_ref().is_some_and(|record| record.is_live());
     let mut invocation_note = None;
     let mut stale_invocation = None;
+    let mut legacy_invocation_evidence = None;
     if let Some(record) = invocation.as_ref().filter(|record| record.is_live()) {
         // #1602 already ignores an invocation for a durably skipped slice.
         // Reporting the same observation keeps that decision unchanged; only
         // a non-skipped stage goes through stale-invocation reconciliation.
         if durable_slice != DurableSliceState::Skipped {
-            match classify_live_invocation(&agent_dir, &spec.agent_name, record, probe).await? {
+            match classify_live_invocation(project_dir, &agent_dir, &spec.agent_name, record, probe)
+                .await?
+            {
                 InvocationLiveness::NotLive => live_invocation = false,
                 InvocationLiveness::Live { reason } => {
                     live_invocation = true;
@@ -1031,6 +1038,16 @@ async fn inspect_ordered_branch(
                     live_invocation = false;
                     invocation_note = Some(evidence.summary());
                     stale_invocation = Some(evidence);
+                }
+                InvocationLiveness::LegacyStale { evidence } => {
+                    live_invocation = false;
+                    invocation_note = Some(evidence.summary());
+                    legacy_invocation_evidence = Some(evidence);
+                }
+                InvocationLiveness::LegacyGated { evidence, reason } => {
+                    live_invocation = true;
+                    invocation_note = Some(reason);
+                    legacy_invocation_evidence = Some(evidence);
                 }
             }
         }
@@ -1046,6 +1063,7 @@ async fn inspect_ordered_branch(
         live_invocation,
         invocation_note,
         stale_invocation,
+        legacy_invocation_evidence,
         durable_slice,
         unique_commits,
         publications: branch_publications,
@@ -1098,7 +1116,7 @@ fn git_ref_sha(project_dir: &Path, reference: &str) -> Result<Option<String>> {
     }
 }
 
-fn recreate_remote_name(project_dir: &Path) -> String {
+pub(super) fn recreate_remote_name(project_dir: &Path) -> String {
     std::process::Command::new("git")
         .args(["config", "--get", "exomonad.remote"])
         .current_dir(project_dir)
@@ -1110,7 +1128,11 @@ fn recreate_remote_name(project_dir: &Path) -> String {
         .unwrap_or_else(|| "origin".to_owned())
 }
 
-fn remote_branch_sha(project_dir: &Path, remote: &str, branch: &str) -> Result<Option<String>> {
+pub(super) fn remote_branch_sha(
+    project_dir: &Path,
+    remote: &str,
+    branch: &str,
+) -> Result<Option<String>> {
     let output = std::process::Command::new("git")
         .args([
             "ls-remote",
@@ -1133,7 +1155,7 @@ fn remote_branch_sha(project_dir: &Path, remote: &str, branch: &str) -> Result<O
         .map(str::to_owned))
 }
 
-fn remote_is_configured(project_dir: &Path, remote: &str) -> bool {
+pub(super) fn remote_is_configured(project_dir: &Path, remote: &str) -> bool {
     std::process::Command::new("git")
         .args(["config", "--get", &format!("remote.{remote}.url")])
         .current_dir(project_dir)
@@ -1142,19 +1164,7 @@ fn remote_is_configured(project_dir: &Path, remote: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// True only when the remote branch is *proven* absent: no such remote is
-/// configured, or the remote answered with no matching ref. Any inspection
-/// failure is "not proven absent", so a fresh-cleanup retirement is never taken
-/// on it. The remote ref itself is never deleted by cleanup.
-fn remote_branch_proven_absent(project_dir: &Path, branch: &str) -> bool {
-    let remote = recreate_remote_name(project_dir);
-    if !remote_is_configured(project_dir, &remote) {
-        return true;
-    }
-    matches!(remote_branch_sha(project_dir, &remote, branch), Ok(None))
-}
-
-fn delete_remote_branch_with_lease(
+pub(super) fn delete_remote_branch_with_lease(
     project_dir: &Path,
     remote: &str,
     branch: &str,
@@ -1321,14 +1331,15 @@ async fn leaf_branch_cleanups(
         let identity_present =
             leaf_identity_dir(project_dir, publication).is_some_and(|dir| dir.is_dir());
         // A completed fresh-plan cleanup retires the exact branch through its
-        // immutable operation record, but only while every ref and the
-        // worktree are still gone and the backup ref still proves the head.
-        // The remote ref is deliberately never retired: fresh cleanup does not
-        // touch remotes.
+        // immutable operation record: every local ref and the worktree are
+        // gone, the backup ref proves the preserved head, and the retirement
+        // names the exact remote head. A PRESERVE-REMOTE operation is honored
+        // only while the remote still points at that recorded head; a moved
+        // remote head un-retires the branch and gates. A DELETE-REMOTE
+        // operation is honored only when the remote ref is proven absent.
         if local_head.is_none()
             && worktree.is_none()
-            && remote_head.is_none()
-            && fresh_cleanup::cleanup_retirement(project_dir, branch)?.is_some()
+            && fresh_cleanup::cleanup_retirement_honored(project_dir, branch)?.is_some()
         {
             continue;
         }
@@ -2323,11 +2334,12 @@ async fn build_recreate_plan_with_probe(
     for publication in &registry {
         // A completed fresh-plan cleanup retires the exact publication by
         // journal. Recreate must not close, protect, or remove that record
-        // again; the branch and its backup ref already account for it. The
-        // remote ref is deliberately never retired: cleanup does not touch
-        // remotes, so a surviving remote ref falls back to the normal gates.
-        if fresh_cleanup::cleanup_retirement(project_dir, &publication.head_branch)?.is_some()
-            && remote_branch_proven_absent(project_dir, &publication.head_branch)
+        // again; the branch and its backup ref already account for it. A
+        // PRESERVE-REMOTE retirement is honored only while the retained remote
+        // head equals the operation's recorded head; a DELETE-REMOTE
+        // retirement requires the remote ref to be proven absent.
+        if fresh_cleanup::cleanup_retirement_honored(project_dir, &publication.head_branch)?
+            .is_some()
         {
             continue;
         }
@@ -2487,6 +2499,12 @@ async fn prepare_recreate(
         )
         .collect::<Vec<_>>();
     if !gates.is_empty() {
+        // Evidence-only: a destructive attempt records what was collected for
+        // a no-process-identity invocation even though it must refuse. It
+        // never turns the unknown invocation into a dead one.
+        if !dry_run {
+            record_legacy_invocation_evidence(project_dir, &plan, "gated")?;
+        }
         let mut message = String::from("refusing --recreate: branch cleanup is gated:");
         for (branch, gate) in gates {
             message.push_str(&format!("\n  {branch}: {gate}"));
@@ -2503,8 +2521,40 @@ async fn prepare_recreate(
             "refusing --recreate because protected PRs are present; pass --force-recreate together with --confirm-recreate to override"
         );
     }
+    record_legacy_invocation_evidence(project_dir, &plan, "destructive")?;
     record_stale_invocation_recoveries(project_dir, &plan).await?;
     Ok(Some(plan))
+}
+
+/// Publish the collected evidence for every legacy invocation with no process
+/// identity. Evidence is written for both decisions: a structural lock proof
+/// (`stale`) and a still-gated unknown. It does not reclassify anything.
+fn record_legacy_invocation_evidence(
+    project_dir: &Path,
+    plan: &RecreatePlan,
+    phase: &str,
+) -> Result<()> {
+    for branch in &plan.ordered_branches {
+        let Some(evidence) = branch.observation.legacy_invocation_evidence.as_ref() else {
+            continue;
+        };
+        append_legacy_invocation_evidence(
+            project_dir,
+            &branch.spec.agent_name,
+            evidence,
+            &format!(
+                "exomonad init --recreate ({phase}, pid {})",
+                std::process::id()
+            ),
+        )
+        .with_context(|| {
+            format!(
+                "could not record the collected legacy invocation evidence for {}",
+                branch.spec.branch
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// Append the audited recovery for every invocation the plan proved stale.
@@ -6546,7 +6596,7 @@ fn archive_controller_exit_reason(project_dir: &Path) -> Result<Option<PathBuf>>
     }
 }
 
-async fn server_socket_is_healthy(project_dir: &Path) -> bool {
+pub(super) async fn server_socket_is_healthy(project_dir: &Path) -> bool {
     let socket_path = project_dir.join(".exo/server.sock");
     if !socket_path.exists() {
         return false;
@@ -12270,6 +12320,7 @@ mod tests {
             dirty_worktree: false,
             live_invocation: false,
             invocation_note: None,
+            legacy_invocation_evidence: None,
             stale_invocation: None,
             durable_slice: DurableSliceState::Unknown,
             unique_commits,

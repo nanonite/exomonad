@@ -118,48 +118,80 @@ exomonad cleanup apply \
   --inventory-fingerprint <fingerprint> \
   --target leaf:main.leaf \
   --reason "operator: retire the #811 residue"
+# Separate opt-in for deleting the named targets' verified remote refs:
+exomonad cleanup apply ... --delete-remote --target remote:main.leaf
 ```
 
 Inventory is read-only and derives candidates and gates from the same
 `build_recreate_plan` observation code recreate uses. Each target has a stable
-id (`ordered:<branch>`, `leaf:<branch>`, `worktree:<path>`, `branch:<ref>`),
-its blocking reasons, and an evidence hash; the inventory has one fingerprint.
-A relative `--project-root` (the default `.`) is resolved to the process working
-directory and normalized before any identity or worktree comparison, so the
-documented invocation from the repository root compares the absolute durable
-paths ordered identities record. Unowned worktrees and branches are listed but
-never cleanable. Apply
+id (`ordered:<branch>`, `leaf:<branch>`, `worktree:<path>`, `branch:<ref>`,
+`remote:<branch>`, `retired:<branch>`), its blocking reasons, and an evidence
+hash; the inventory has one fingerprint. It covers local and remote refs: a
+branch that survives only on the remote is a `remote:<branch>` target whose
+actual head is the remote head, and a branch a completed operation already
+retired is listed as `retired:<branch>` with its operation id rather than being
+re-enumerated as fresh residue. A relative `--project-root` (the default `.`)
+is resolved to the process working directory and normalized before any identity
+or worktree comparison, so the documented invocation from the repository root
+compares the absolute durable paths ordered identities record. Unowned
+worktrees and branches are listed but never cleanable. Apply
 re-inventories under the init lifecycle lock and refuses, changing nothing, if
-the fingerprint or any named target's evidence hash changed, if a target is
-unknown, or if a target is not cleanable; it never touches an unnamed target.
+the fingerprint or any named target's evidence hash (including the exact remote
+head) changed, if a target is unknown, or if a target is not cleanable; it
+never touches an unnamed target.
 For each named target it archives the invocation, identity, publication, and
 PR observation records under `.exo/tl-loop/fresh-cleanup/<operation>/`, writes
 `refs/exo-cleanup/<operation>/<branch>` at the actual head, journals before and
-after hashes, and only then removes the worktree and local branch ref. It never
-deletes a remote branch, rewrites history, removes an identity/publication
-record, or creates an identity. A completed operation retires the exact branch
-through the journal; recreate ignores it only while the backup ref proves the
-preserved head, the operation archive directory exists, and the worktree, local
-branch, and remote ref are all gone. Any missing proof falls back to the normal
-gates. Whether an explicit authorization may override a gate is decided by a
-closed gate kind (`MissingIdentity`, `HeadDrift`, `PublicationEvidence`,
-`LiveInvocation`, `WorktreeShape`, `Dirty`, `Other`), never by the
-human-readable gate text, which is display and audit evidence only; `Other` is
-never overridable.
+after hashes, and only then removes the worktree and local branch ref. For a
+remote-only head it fetches the exact object first and refuses when the fetched
+head differs or the object is not present. The default PRESERVE-REMOTE mode
+never deletes a remote ref; it records the exact remote head. DELETE-REMOTE
+requires both the separate `--delete-remote` opt-in and the exact target ids,
+and deletes only a remote ref whose current head still equals the authorized
+head (a lease/CAS); a head that moved refuses. It never rewrites history,
+removes an identity/publication record, or creates an identity. A completed
+operation retires the exact branch through the journal while the backup ref
+proves the preserved head and the operation archive directory exists, and:
+PRESERVE-REMOTE is honored even though the remote still exists, but only while
+that remote still points at the head the operation recorded (a moved remote
+head un-retires it and gates); DELETE-REMOTE is honored only when the remote ref
+is proven absent. An operation record written before #1611 has no separate
+remote-head field; its preserved head is used as the recorded remote head, so a
+retained remote still retires the branch only while it equals that exact head.
+Any missing proof falls back to the normal gates. Whether an
+explicit authorization may override a gate is decided by a closed gate kind
+(`MissingIdentity`, `HeadDrift`, `PublicationEvidence`, `LiveInvocation`,
+`WorktreeShape`, `Dirty`, `Other`), never by the human-readable gate text, which
+is display and audit evidence only; `Other` is never overridable.
 
-It refuses a live or unprovable invocation (only #1608's positive proof is
-stale), a live or unknown worker/pane, a live project server socket, a dirty
-worktree, an open or protected PR, an inaccessible Forgejo/PR lookup when the
-target needs PR state, and `main`/the default branch. A closed or merged drifted PR is accepted only with
-exact-target authorization; the operation record carries both heads and the
-backup ref preserves the actual head. A missing identity is accepted only with
-exact-target authorization, and the record states `no durable identity`.
+A legacy ordered invocation with no recorded process identity is evidence-only.
+The collector records the tmux absence, project server-socket state, a `/proc`
+scan for project controller processes, and the state of the shipped
+controller's `.exo/tl-loop/controller-lifecycle.lock`; the record is published
+with the same immutable hard-link discipline under
+`.exo/tl-loop/invocation-evidence/<agent>-<invocation>.json`. Only an
+exclusively acquirable, previously-owned controller lifecycle lock is
+structural proof that no controller holds the run; a plain scan that finds
+nothing is not proof. Without that proof the invocation stays gated and the
+message names the missing evidence and how to supply it. A destructive attempt
+records the evidence even when it refuses; a dry run records nothing.
+
+It refuses a live or unprovable invocation (only #1608's positive proof, or
+#1611's structural controller-lock proof, is stale), a live or unknown
+worker/pane, a live project server socket, a dirty worktree, an open or
+protected PR, an inaccessible Forgejo/PR lookup when the target needs PR state,
+and `main`/the default branch. A closed or merged drifted PR is accepted only
+with exact-target authorization; the operation record carries both heads and
+the backup ref preserves the actual head. A missing identity is accepted only
+with exact-target authorization, and the record states `no durable identity`.
 Repeating the same authorization resumes an interrupted operation without
 double-archiving or double-removing; a different authorization against a
 half-done operation refuses, and the lifecycle lock excludes concurrent apply.
 The compiled actual-init acceptance for a fresh run with no replay and no
-duplicate effects is tracked separately as #1610; the committed tests are
-plan/function level.
+duplicate effects is `just e2e-remote-retirement`
+(`E2E_REMOTE_RETIREMENT_ONLY=1`), which also covers the production-shaped
+post-cleanup state, PRESERVE-REMOTE and separately authorized DELETE-REMOTE,
+and the legacy no-PID gate.
 The `record-plan-snapshot` stdin command persists plan bytes captured by a
 controller. It holds the plan transition lock, rejects any existing transition
 journal, and repairs a missing digest only for an identical snapshot.

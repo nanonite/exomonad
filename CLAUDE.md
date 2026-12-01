@@ -190,31 +190,58 @@ exomonad cleanup inventory --out .exo/tl-loop/fresh-cleanup-inventory.json
 exomonad cleanup apply --inventory .exo/tl-loop/fresh-cleanup-inventory.json \
   --inventory-fingerprint <fingerprint> --target leaf:main.leaf \
   --reason "operator: retire the obsolete residue"
+# Only with the separate opt-in, the named targets' verified remote refs are
+# deleted after their heads are preserved:
+exomonad cleanup apply ... --delete-remote --target remote:main.leaf
 ```
 
 Inventory is read-only and reuses the recreate observation and gate code; each
 target has a stable id, blocking reasons, and an evidence hash, and the
-inventory has one fingerprint. Apply re-inventories under the init lifecycle
-lock, refuses if the fingerprint or any named target's evidence hash changed,
-refuses unknown or uncleanable targets, and never acts on an unnamed target.
-For each named target it archives the invocation, identity, publication, and PR
-observation records, writes `refs/exo-cleanup/<operation>/<branch>` at the
-actual head, journals before/after hashes, and only then removes the worktree
-and local branch ref. Remotes, history, identities, and publication records are
-never rewritten; a completed operation retires the exact branch through the
-journal only while the backup ref proves the preserved head, the operation
-archive directory exists, and the worktree, local branch, and remote ref are all
-gone. Whether explicit authorization may override a gate is decided by a closed
-gate kind, not by the gate's display text; an unclassified gate is never
-overridable. It still refuses a live or unprovable invocation (only #1608's positive
-proof is stale), a live or unknown worker/pane, a live project server socket, a
-dirty worktree, an open or protected PR, an inaccessible Forgejo/PR lookup when
-PR state is needed, and `main`/the default branch. A closed or merged drifted PR needs exact-target
+inventory has one fingerprint. It covers local and remote refs: a remote-only
+branch from a closed/merged publication is a `remote:<branch>` target whose
+actual head is the remote head, and a branch a completed operation already
+retired is listed as `retired:<branch>` with its operation id instead of being
+re-enumerated as fresh residue. Apply re-inventories under the init lifecycle
+lock, refuses if the fingerprint or any named target's evidence hash (including
+the remote head) changed, refuses unknown or uncleanable targets, and never acts
+on an unnamed target. For each named target it archives the invocation,
+identity, publication, and PR observation records, writes
+`refs/exo-cleanup/<operation>/<branch>` at the actual head (fetching a
+remote-only head first and verifying the object is present), journals
+before/after hashes, and only then removes the worktree and local branch ref.
+The default PRESERVE-REMOTE mode never deletes a remote ref; it records the
+exact remote head in the operation. DELETE-REMOTE requires both the separate
+`--delete-remote` opt-in and the exact target ids, and deletes only a remote ref
+whose current head still equals the authorized head (a lease/CAS). Remotes,
+history, identities, and publication records are never rewritten. A completed
+operation retires the exact branch through the journal while the backup ref
+proves the preserved head and the operation archive directory exists, and:
+PRESERVE-REMOTE is honored even though the remote still exists, but only while
+that remote still points at the head the operation recorded (a moved remote
+head un-retires it and gates); DELETE-REMOTE is honored only when the remote ref
+is proven absent. An operation record written before #1611 has no separate
+remote-head field; its preserved head is used as the recorded remote head. A
+legacy invocation with no process identity is evidence-only:
+the collector records the tmux absence, server-socket state, `/proc` controller
+scan, and the shipped controller's `.exo/tl-loop/controller-lifecycle.lock`
+state under `.exo/tl-loop/invocation-evidence/`. Only an exclusively acquirable,
+previously-owned controller lock is structural proof that no controller holds
+the run; a plain scan that finds nothing never turns unknown into dead, and the
+invocation stays gated with a message naming the missing evidence. Whether
+explicit authorization may override a gate is decided by a closed gate kind,
+not by the gate's display text; an unclassified gate is never overridable. It
+still refuses a live or unprovable invocation (only #1608's positive proof, or
+#1611's structural controller-lock proof, is stale), a live or unknown
+worker/pane, a live project server socket, a dirty worktree, an open or
+protected PR, an inaccessible Forgejo/PR lookup when PR state is needed, and
+`main`/the default branch. A closed or merged drifted PR needs exact-target
 authorization and records both heads; a missing identity needs exact-target
 authorization and records `no durable identity`. Repeat resumes idempotently,
 a different authorization against a half-done operation refuses, and concurrent
 apply is excluded by the lock. The compiled actual-init acceptance for a fresh
-run with no replay and no duplicate effects is tracked separately as #1610.
+run with no replay and no duplicate effects is `just e2e-remote-retirement`
+(`REMOTERETIRE-1..7`), which also covers remote preserve/delete and the legacy
+no-PID gate.
 
 The controller waits for `.exo/tl-loop/plan.json` when no structured
 `initial_prompt` is configured. A plan document contains a `plan` object with
@@ -581,8 +608,9 @@ just e2e-stored-proof      # #1433 retained v1 terminal-owner proof acceptance (
 just e2e-stored-proof-literal  # #1433 literal retained v1 proof acceptance (LITERAL-1..5)
 just e2e-dispatch-collision    # #1511 reauthorized dispatch-declaration acceptance (DISPATCH-1..6)
 just e2e-stale-cleanup     # #1608/#1609 compiled stale-invocation + fresh-cleanup acceptance (STALEINV-1..6, FRESHCLEAN-1..5)
+just e2e-remote-retirement  # #1611 production-shaped remote retirement, preserve/delete modes, legacy no-PID (REMOTERETIRE-1..7)
 ```
-Acceptance modes (`e2e-role-config`, `e2e-stored-proof`, `e2e-stored-proof-literal`, `e2e-dispatch-collision`, `e2e-stale-cleanup`, `e2e-recreated-leaf-recovery`, `e2e-tl-loop-active`), the `just test`/`rust-test`/`rust-test-all`/typecheck-ratchet rules, and tmux first-window environment tests are described in [docs/guides/e2e-acceptance.md](docs/guides/e2e-acceptance.md). New Rust test targets must be reachable from `just test` and `just rust-test-all`.
+Acceptance modes (`e2e-role-config`, `e2e-stored-proof`, `e2e-stored-proof-literal`, `e2e-dispatch-collision`, `e2e-stale-cleanup`, `e2e-remote-retirement`, `e2e-recreated-leaf-recovery`, `e2e-tl-loop-active`), the `just test`/`rust-test`/`rust-test-all`/typecheck-ratchet rules, and tmux first-window environment tests are described in [docs/guides/e2e-acceptance.md](docs/guides/e2e-acceptance.md). New Rust test targets must be reachable from `just test` and `just rust-test-all`.
 
 ### E2E Test Pattern
 

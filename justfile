@@ -961,6 +961,15 @@ e2e-dispatch-interruptions:
 e2e-stale-cleanup:
     E2E_STALE_CLEANUP_ONLY=1 ./tests/e2e/init-recovery/run.sh
 
+# Run the #1611 compiled remote fresh-plan retirement acceptance: the
+# production-shaped post-cleanup state (remote-only leaf, drifted cleaned
+# leaf, merged architecture remote, legacy no-PID controller, no tmux), the
+# PRESERVE-REMOTE flow to one fresh plan, the separately authorized
+# DELETE-REMOTE flow, negatives, crash resume and concurrency. Prints
+# REMOTERETIRE-1..7 and REMOTERETIRE-ALL PASS.
+e2e-remote-retirement:
+    E2E_REMOTE_RETIREMENT_ONLY=1 ./tests/e2e/init-recovery/run.sh
+
 # Check the init-recovery E2E harness without launching tmux
 check-e2e-init-recovery:
     bash -n tests/e2e/init-recovery/run.sh
@@ -971,7 +980,9 @@ check-e2e-init-recovery:
     bash -n tests/e2e/init-recovery/stored-proof-literal-acceptance.sh
     bash -n tests/e2e/init-recovery/dispatch-collision-acceptance.sh
     bash -n tests/e2e/init-recovery/stale-cleanup-acceptance.sh
-    {{py}} -m py_compile tests/e2e/init-recovery/stale_cleanup_fixture.py tests/e2e/init-recovery/stale-cleanup-forgejo.py
+    bash -n tests/e2e/init-recovery/remote-retirement-acceptance.sh
+    bash -n tests/e2e/init-recovery/remote-retirement-mutations.sh
+    {{py}} -m py_compile tests/e2e/init-recovery/stale_cleanup_fixture.py tests/e2e/init-recovery/stale-cleanup-forgejo.py tests/e2e/init-recovery/remote_retirement_fixture.py tests/e2e/init-recovery/remote-retirement-forgejo.py
     bash tests/e2e/init-recovery/check-init-process-group-kill.sh
     {{py}} -m py_compile tests/e2e/init-recovery/check_role_config_preflight.py tests/e2e/init-recovery/seed-stored-proof.py tests/e2e/init-recovery/check-stored-proof-negatives.py tests/e2e/init-recovery/check-dispatch-negatives.py tests/e2e/init-recovery/drive-refused-dispatch.py tests/e2e/init-recovery/rehash-dispatch-artifacts.py
     bash -n tests/e2e/init-recovery/tl-window-state.sh

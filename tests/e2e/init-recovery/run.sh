@@ -1825,7 +1825,7 @@ PY
 }
 
 e2e_phase "Phase 0" "Checking preconditions..."
-if [[ "${E2E_ROLE_CONFIG_ONLY:-0}" == "1" || "${E2E_STORED_PROOF_ONLY:-0}" == "1" || "${E2E_DISPATCH_COLLISION_ONLY:-0}" == "1" || "${E2E_DISPATCH_INTERRUPT_ONLY:-0}" == "1" || "${E2E_STALE_CLEANUP_ONLY:-0}" == "1" ]]; then
+if [[ "${E2E_ROLE_CONFIG_ONLY:-0}" == "1" || "${E2E_STORED_PROOF_ONLY:-0}" == "1" || "${E2E_DISPATCH_COLLISION_ONLY:-0}" == "1" || "${E2E_DISPATCH_INTERRUPT_ONLY:-0}" == "1" || "${E2E_STALE_CLEANUP_ONLY:-0}" == "1" || "${E2E_REMOTE_RETIREMENT_ONLY:-0}" == "1" ]]; then
     # The role-configuration, stored-proof, dispatch and stale-cleanup phases
     # never shell out to ripgrep, so their fixed `./run.sh` contracts also work
     # from a host shell that does not have rg on PATH. The other modes still
@@ -1855,7 +1855,8 @@ cleanup() {
             /tmp/exo1433-literal-tmux.*|"${E2E_TMUX_TMPDIR_ROOT:-${TMPDIR:-/tmp}}"/exo1433-literal-tmux.*|\
             /tmp/exo1433-stored-tmux.*|"${E2E_TMUX_TMPDIR_ROOT:-${TMPDIR:-/tmp}}"/exo1433-stored-tmux.*|\
             /tmp/exo1511-dispatch-tmux.*|"${E2E_TMUX_TMPDIR_ROOT:-${TMPDIR:-/tmp}}"/exo1511-dispatch-tmux.*|\
-            /tmp/exo1610-stale-tmux.*|"${E2E_TMUX_TMPDIR_ROOT:-${TMPDIR:-/tmp}}"/exo1610-stale-tmux.*)
+            /tmp/exo1610-stale-tmux.*|"${E2E_TMUX_TMPDIR_ROOT:-${TMPDIR:-/tmp}}"/exo1610-stale-tmux.*|\
+            /tmp/exo1611-remote-tmux.*|"${E2E_TMUX_TMPDIR_ROOT:-${TMPDIR:-/tmp}}"/exo1611-remote-tmux.*)
                 rm -rf -- "$AGGREGATE_TMUX_TMPDIR"
                 ;;
         esac
@@ -2021,6 +2022,25 @@ if [[ "${E2E_STALE_CLEANUP_ONLY:-0}" == "1" ]]; then
         "$EXOMONAD_BIN" "$WORK_DIR/stale-cleanup" "$STALE_HOME" "$CODEX_HOME" \
         "$PROJECT_ROOT" "$WASM_ARTIFACT_DIR"
     e2e_log "PASS: STALEINV-ALL PASS and FRESHCLEAN-ALL PASS"
+    exit 0
+fi
+
+# Remote fresh-plan retirement acceptance (#1611): the production-shaped
+# post-cleanup state, PRESERVE-REMOTE and separately authorized DELETE-REMOTE,
+# legacy no-PID evidence, negatives, crash resume and concurrency.
+if [[ "${E2E_REMOTE_RETIREMENT_ONLY:-0}" == "1" ]]; then
+    AGGREGATE_TMUX_TMPDIR="$(mktemp -d "${E2E_TMUX_TMPDIR_ROOT:-${TMPDIR:-/tmp}}/exo1611-remote-tmux.XXXXXX")"
+    unset TMUX TMUX_PANE
+    export TMUX_TMPDIR="$AGGREGATE_TMUX_TMPDIR"
+    e2e_log "Remote-retirement tmux server isolated to $TMUX_TMPDIR"
+    RR_HOME="$WORK_DIR/remote-retirement-home"
+    mkdir -p "$RR_HOME/.exo"
+    E2E_REMOTE_RETIREMENT_OLD_REFUSAL="${E2E_REMOTE_RETIREMENT_OLD_REFUSAL:-$SCRIPT_DIR/fixtures/remote-retirement-old-code-refusal.log}" \
+    E2E_REMOTE_RETIREMENT_RETAIN="${E2E_REMOTE_RETIREMENT_RETAIN:-$WORK_DIR/remote-retirement-retained}" \
+        bash "$SCRIPT_DIR/remote-retirement-acceptance.sh" \
+        "$EXOMONAD_BIN" "$WORK_DIR/remote-retirement" "$RR_HOME" "$CODEX_HOME" \
+        "$PROJECT_ROOT" "$WASM_ARTIFACT_DIR"
+    e2e_log "PASS: REMOTERETIRE-ALL PASS"
     exit 0
 fi
 

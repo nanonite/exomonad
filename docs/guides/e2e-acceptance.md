@@ -110,6 +110,40 @@ effect for a retired slice is replayed or duplicated. It prints
 journal, backup-ref shas, ledger segments) under
 `E2E_STALE_CLEANUP_RETAIN` when set.
 
+`just e2e-remote-retirement` (`E2E_REMOTE_RETIREMENT_ONLY=1`) closes the gap
+left by #1608/#1609/#1610 after a successful cleanup, when recreate still saw
+retained remote refs and a legacy no-PID controller. It reuses the Phase 0
+build, fresh WASM, isolated HOME/Codex home and a run-scoped `TMUX_TMPDIR` with
+no server. The production-shaped fixture has a remote-only leaf, an
+already-cleaned leaf whose closed PR records a drifted head, a merged
+architecture PR whose remote is retained, and a legacy positive-stage
+invocation with no process identity. Step 1 runs the ded35037 build against the
+same fixture and records its gated plan and destructive refusal; when that
+build is absent it verifies the checked-in captured refusal at
+`tests/e2e/init-recovery/fixtures/remote-retirement-old-code-refusal.log` and
+prints the skip, never silently. Inventory lists the
+remote-only target as cleanable with its backup-ref plan and recognizes the
+prior retirements. PRESERVE-REMOTE cleanup fetches and verifies the actual
+remote head into `refs/exo-cleanup/<operation>/<branch>`, leaves every remote
+untouched, and lets `--recreate`/`--start` reach exactly one fresh plan with no
+replay and no duplicate effect even after a restarted init; moving a retained
+remote head un-retires the branch and gates again. DELETE-REMOTE is a separate
+fixture: the default apply deletes nothing, the `--delete-remote` opt-in deletes
+only the exact verified refs under a lease, and a head that moved refuses.
+Negatives cover a missing target, changed head, unreachable forge, conflicting
+half-done operation, dirty unowned worktree, protected `main`, a held controller
+lock (no process is stopped), an unknown no-PID invocation (stays gated, names
+the missing evidence, and publishes the evidence record), a partial crash
+resume, a byte-identical repeat, concurrent apply, and an unverifiable
+remote-only backup object. It prints `REMOTERETIRE-1..7` then
+`REMOTERETIRE-ALL PASS` and retains operation, journal, backup-ref and remote
+head fingerprints under `E2E_REMOTE_RETIREMENT_RETAIN`.
+`tests/e2e/init-recovery/remote-retirement-mutations.sh` mutation-checks the
+acceptance: honoring a retirement without the remote-head comparison, deleting
+without the opt-in, treating a no-PID invocation as dead, and skipping the
+remote-only backup verification each make a named step fail, and the source is
+restored byte-for-byte.
+
 `just e2e-recreated-leaf-recovery` is non-interactive like
 `just e2e-tl-loop-active`: it builds the binary and WASM from this worktree,
 brings up its own disposable Forgejo, and prints one PASS/FAIL line per T-item.
